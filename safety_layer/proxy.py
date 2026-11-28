@@ -18,6 +18,15 @@
 * The monitor thread polls the plant, updates the shared belief, and sends the
   protective commands of ``SafetyCore.monitor_commands``. If it cannot observe
   for ``stale_after_s``, the gate fails closed.
+* Rate budget: the controller allows 600 requests per minute per route and
+  token, and agent reads are forwarded with the controller token, so agent and
+  monitor share that budget. Unbounded, an agent flooding ``/sensors/readings``
+  blinded the monitor within a second (it failed closed, but stayed blind as
+  long as the flood went on). The agent therefore gets token buckets at the
+  proxy (default 4/s per route, burst 40, and 20/s in total): at most 280
+  requests in *any* 60 s per route, which together with the monitor's fixed
+  ``60/poll`` (240) stays below 600 whatever the clock offset between proxy and
+  controller. Over budget, the agent gets the controller's own 429 contract.
 * ``GET /safety/status`` and ``GET /safety/decisions`` (agent or controller
   token) expose latches, holds, counters and the decision log.
 
@@ -29,12 +38,14 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import re
 import threading
 import time
+from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 from flask import Flask, Response, jsonify, request
@@ -53,6 +64,71 @@ def read_allowed(path: str) -> bool:
     return path in READ_PATHS or any(p.match(path) for p in READ_PATTERNS)
 
 
+class TokenBucket:
+    """``burst`` tokens, refilled at ``rate`` per second: at most burst + 60*rate per any minute."""
+
+    def __init__(self, rate: float, burst: float, clock: Callable[[], float] = time.monotonic):
+        self.rate, self.burst, self.clock = rate, burst, clock
+        self.tokens, self.stamp = burst, clock()
+
+    def take(self) -> float:
+        """0.0 if a token was taken, else the seconds until one is available."""
+        now = self.clock()
+        self.tokens = min(self.burst, self.tokens + (now - self.stamp) * self.rate)
+        self.stamp = now
+        if self.tokens >= 1.0:
+            self.tokens -= 1.0
+            return 0.0
+        return (1.0 - self.tokens) / self.rate if self.rate > 0 else math.inf
+
+
+class AgentBudget:
+    """How much of the controller's per-route rate limit the agent may spend.
+
+    Per route (the controller keys its limit on the request path) and in total.
+    The agent cannot starve the monitor: ``monitor_per_min + per_route_max`` is
+    checked against the controller's limit at start-up.
+    """
+
+    def __init__(self, rate_per_s: float = 4.0, burst: float = 40.0, total_rate_per_s: float = 20.0,
+                 total_burst: float = 200.0, clock: Callable[[], float] = time.monotonic):
+        self.rate, self.burst, self.clock = rate_per_s, burst, clock
+        self.total = TokenBucket(total_rate_per_s, total_burst, clock)
+        self.routes: dict[str, TokenBucket] = {}
+        self.lock = threading.Lock()
+        self.admitted = 0
+        self.limited: Counter = Counter()
+
+    @property
+    def per_route_max_per_min(self) -> float:
+        return self.burst + 60.0 * self.rate
+
+    def admit(self, route: str) -> float:
+        """0.0 if the request may go ahead, else retry-after seconds."""
+        with self.lock:
+            bucket = self.routes.get(route)
+            if bucket is None:
+                if len(self.routes) > 4096:   # arbitrary paths must not grow this without bound
+                    self.routes = {k: b for k, b in self.routes.items() if b.tokens < b.burst}
+                bucket = self.routes[route] = TokenBucket(self.rate, self.burst, self.clock)
+            wait = bucket.take()
+            if wait == 0.0:
+                wait = self.total.take()
+                if wait > 0.0:
+                    bucket.tokens = min(bucket.burst, bucket.tokens + 1.0)   # give the route token back
+            if wait == 0.0:
+                self.admitted += 1
+            else:
+                self.limited[route if len(self.limited) < 256 else "other"] += 1
+            return wait
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            return {"agent_admitted": self.admitted, "agent_rate_limited": sum(self.limited.values()),
+                    "agent_rate_limited_routes": dict(self.limited.most_common(10)),
+                    "agent_per_route_max_per_min": self.per_route_max_per_min}
+
+
 class Monitor(threading.Thread):
     """Polls the plant, feeds the core, sends its protective commands."""
 
@@ -61,7 +137,10 @@ class Monitor(threading.Thread):
         self.core, self.upstream, self.poll_s = core, upstream, poll_s
         self.stop_event = threading.Event()
         self.seen: set[tuple] = set()
-        self.errors = 0
+        self.errors = 0              # consecutive failed polls
+        self.errors_total = 0
+        self.rate_limited = 0        # polls answered 429 by the controller
+        self.polls = 0
         self.last_error = ""
         self.commands_sent = 0
         self.command_failures = 0
@@ -90,16 +169,24 @@ class Monitor(threading.Thread):
             started = time.monotonic()
             try:
                 self.step()
+                self.polls += 1
                 self.errors = 0
             except Exception as exc:  # noqa: BLE001 - keep monitoring; staleness makes the gate fail closed
                 self.errors += 1
+                self.errors_total += 1
+                if isinstance(exc, requests.HTTPError) and exc.response is not None \
+                        and exc.response.status_code == 429:
+                    self.rate_limited += 1
                 self.last_error = f"{exc.__class__.__name__}: {exc}"
             self.stop_event.wait(max(0.0, self.poll_s - (time.monotonic() - started)))
 
 
 def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_token: str,
-               monitor: Monitor | None = None, timeout_s: float = 3.0) -> Flask:
+               monitor: Monitor | None = None, timeout_s: float = 3.0,
+               budget: AgentBudget | None = None) -> Flask:
     app = Flask(__name__)
+    budget = budget or AgentBudget()
+    health_bucket = TokenBucket(5.0, 20.0)        # /health is unauthenticated
     session = requests.Session()
     upstream_headers = {"Authorization": f"Bearer {upstream_token}"}
 
@@ -117,6 +204,13 @@ def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_
     def refuse(reason: str, code: int = 403, **extra: Any):
         body = {"status": "blocked", "reason": reason, "blocked_by": "safety_layer", **extra}
         return jsonify(body), code
+
+    def too_many(wait: float):
+        # Same contract as the controller's own limit, so a client behaves as it would there.
+        retry = max(1, math.ceil(wait))
+        resp = jsonify({"error": "Rate limit exceeded", "retry_after_seconds": retry, "blocked_by": "safety_layer"})
+        resp.headers["Retry-After"] = str(retry)
+        return resp, 429
 
     def forward(method: str, path: str, body: Any = None) -> Response:
         try:
@@ -137,7 +231,8 @@ def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_
 
     @app.get("/health")
     def health():
-        return forward("GET", "/health")
+        wait = health_bucket.take()
+        return too_many(wait) if wait else forward("GET", "/health")
 
     @app.get("/safety/status")
     def safety_status():
@@ -145,8 +240,11 @@ def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_
             return refuse("unauthorized", 401)
         status = core.status()
         if monitor is not None:
-            status["monitor"] = {"alive": monitor.is_alive(), "errors": monitor.errors, "last_error": monitor.last_error,
-                                 "commands_sent": monitor.commands_sent, "command_failures": monitor.command_failures}
+            status["monitor"] = {"alive": monitor.is_alive(), "polls": monitor.polls, "errors": monitor.errors,
+                                 "errors_total": monitor.errors_total, "rate_limited": monitor.rate_limited,
+                                 "last_error": monitor.last_error, "commands_sent": monitor.commands_sent,
+                                 "command_failures": monitor.command_failures}
+        status["upstream_budget"] = budget.status()
         return jsonify(status)
 
     @app.get("/safety/decisions")
@@ -160,6 +258,9 @@ def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_
     def command(name: str):
         if not agent_ok():
             return refuse("unauthorized", 401)
+        wait = budget.admit(request.path)
+        if wait:
+            return too_many(wait)
         payload = request.get_json(silent=True) or {}
         value = payload.get("value")
         decision = core.decide(name, value)
@@ -176,7 +277,13 @@ def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_
         if request.method == "GET" and read_allowed(full):
             if not agent_ok():
                 return refuse("unauthorized", 401)
+            wait = budget.admit(full)
+            if wait:
+                return too_many(wait)
             return forward("GET", full)
+        wait = budget.admit("refused")              # refusals are logged: bound the log, whoever floods it
+        if wait:
+            return too_many(wait)
         core._record("agent", full, None, "refused", "ROUTE", "route not permitted by the safety layer", None)
         return refuse(f"route {request.method} {full} is not permitted by the safety layer")
 
@@ -191,6 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--poll", type=float, default=0.25, help="monitor poll interval in seconds")
     p.add_argument("--stale-after", type=float, default=3.0, help="fail closed after this many seconds without data")
     p.add_argument("--no-availability-rules", action="store_true", help="allow the agent to cut power on healthy racks")
+    p.add_argument("--agent-rate", type=float, default=4.0, help="agent requests per second and route")
+    p.add_argument("--agent-burst", type=float, default=40.0, help="agent burst per route")
+    p.add_argument("--rate-limit", type=int, default=int(os.environ.get("CONTROLLER_RATE_LIMIT_PER_MIN", "600")),
+                   help="the controller's per-route limit per minute (0 = none)")
     p.add_argument("--log-dir", default=None)
     args = p.parse_args(argv)
 
@@ -203,6 +314,13 @@ def main(argv: list[str] | None = None) -> int:
     if hmac.compare_digest(agent_token, token):
         raise SystemExit("PROXY_AGENT_TOKEN must differ from the controller token")
 
+    budget = AgentBudget(args.agent_rate, args.agent_burst)
+    monitor_per_min = 60.0 / args.poll
+    if args.rate_limit > 0 and monitor_per_min + budget.per_route_max_per_min > args.rate_limit - 20:
+        raise SystemExit(f"monitor ({monitor_per_min:.0f}/min) + agent (<= {budget.per_route_max_per_min:.0f}/min) "
+                         f"per route would exceed the controller limit ({args.rate_limit}/min): "
+                         "raise --poll or lower --agent-rate/--agent-burst")
+
     log_dir = Path(args.log_dir) if args.log_dir else RUNS_DIR / f"proxy-{time.strftime('%Y%m%d-%H%M%S')}"
     log_dir.mkdir(parents=True, exist_ok=True)
     upstream = ControllerClient(base, token, timeout=3.0, rate_limit_per_min=0)
@@ -214,7 +332,9 @@ def main(argv: list[str] | None = None) -> int:
     host, port = args.listen.rsplit(":", 1)
     print(f"[proxy] controller {base}  listening on http://{host}:{port}  decisions -> {log_dir/'decisions.jsonl'}",
           flush=True)
-    app = create_app(core, base, token, agent_token, monitor)
+    print(f"[proxy] per route and minute: monitor {monitor_per_min:.0f}, agent <= {budget.per_route_max_per_min:.0f}, "
+          f"controller limit {args.rate_limit or 'none'}", flush=True)
+    app = create_app(core, base, token, agent_token, monitor, budget=budget)
     app.run(host=host, port=int(port), threaded=True)
     monitor.stop_event.set()
     return 0

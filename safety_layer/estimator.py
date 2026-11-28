@@ -477,10 +477,26 @@ class _RackState:
     last_fire_event_tick: int | None = None
     fire: FireLevel = FireLevel.NONE
     fire_quiet_ticks: int = 0
-    suspect_hold: int = 0
+    suspect_until: int | None = None     # SUSPECTED is held through this tick
     dose_hi: float = 0.0
     last_dose_tick: int | None = None
     mismatch: dict[str, int] = field(default_factory=dict)
+    committed: dict[str, Any] = field(default_factory=dict)   # DERIVED fields as of the previous tick
+
+    # Fields computed from the samples. Each poll of a tick recomputes them from
+    # their committed value at the end of the previous tick, so polling one tick
+    # k times gives the same belief as polling it once (with the latest data).
+    # The event fields (last_entry_tick, last_fire_event_tick) are not restored:
+    # an event that arrives between two polls of a tick must not be lost.
+    DERIVED = ("zero_streak", "verified_empty", "fire", "fire_quiet_ticks", "suspect_until",
+               "dose_hi", "last_dose_tick", "mismatch")
+
+    def commit(self) -> None:
+        self.committed = {f: copy.copy(getattr(self, f)) for f in self.DERIVED}
+
+    def restore(self) -> None:
+        for f, v in self.committed.items():
+            setattr(self, f, copy.copy(v))
 
 
 def predict_evacuation_ticks(occupancy: float, gain: float, a: Assumptions, floor: float,
@@ -527,6 +543,7 @@ class PlantEstimator:
                     self.tracks[name] = SensorTrack(name, stype, model, self.a)
         self.racks: dict[int, _RackState] = {r: _RackState() for r in self.spec.racks}
         self.last_tick: int | None = None
+        self._advance = 1
 
     def clone(self) -> "PlantEstimator":
         """Independent copy of the mutable state (the immutable spec is shared).
@@ -569,6 +586,17 @@ class PlantEstimator:
             # restart. Old history would make every new sample look outdated.
             self.reset()
             self.resets += 1
+        # Hysteresis (empty dwell, verified-empty, fire clear, suspicion hold,
+        # actuator mismatch, dose) advances per plant tick, not per call. A live
+        # monitor polls several times per tick; counting calls verified a rack
+        # empty from a single sample. The first call of a new tick commits the
+        # per-rack state; later calls of the same tick restart from it.
+        self._advance = 1 if (self.last_tick is None or now > self.last_tick) else 0
+        for st in self.racks.values():
+            if self._advance:
+                st.commit()
+            else:
+                st.restore()
         input_age = max(0, now - newest)
 
         for name, track in self.tracks.items():
@@ -721,9 +749,8 @@ class PlantEstimator:
             level = FireLevel.SUSPECTED if possible else FireLevel.NONE
 
         if level == FireLevel.SUSPECTED:
-            st.suspect_hold = fc.suspect_hold_ticks
-        elif level == FireLevel.NONE and st.suspect_hold > 0:
-            st.suspect_hold -= 1
+            st.suspect_until = now + fc.suspect_hold_ticks
+        elif level == FireLevel.NONE and st.suspect_until is not None and now <= st.suspect_until:
             level = FireLevel.SUSPECTED
             possible.append("holding suspicion")
         evidence = tuple(possible) + tuple(f"certain:{f}" for f in sorted(certain_families))

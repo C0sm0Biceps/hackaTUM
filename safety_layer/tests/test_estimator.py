@@ -478,3 +478,61 @@ def test_more_presence_never_makes_occupancy_safer(seed):
     v[name] = high
     occ_high = b.update(payload(v, tick), actuators(), tick=tick).racks[1].occupancy
     assert occ_high >= occ_low
+
+
+# ---------------------------------------------------------------------------
+# Polling invariance: a live monitor reads the same tick several times
+# ---------------------------------------------------------------------------
+
+def _belief_key(belief):
+    return {r: (b.occupancy, b.fire, b.fire_source, b.occupancy_hi, b.instant_fatal_possible,
+                round(b.dose_hi, 9), tuple((t, round(iv.lo, 9), round(iv.hi, 9)) for t, iv in b.values.items()),
+                tuple((a, v.mismatch_ticks, v.unresponsive) for a, v in b.actuators.items()))
+            for r, b in belief.racks.items()}
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_polling_a_tick_repeatedly_gives_the_same_belief(seed):
+    """The belief depends on plant ticks, not on how often the monitor polls.
+
+    The proxy polls every 0.25 s, i.e. 4x per tick at 1 Hz and 40x at 0.1 Hz.
+    Counting calls instead of ticks verified racks empty from one sample.
+    """
+    rng = random.Random(seed)
+    once, many = PlantEstimator(SPEC, A, use_events=True), PlantEstimator(SPEC, A, use_events=True)
+    stuck_door = rng.random() < 0.5
+    names = list(baseline_values())
+    for tick in range(1, 90):
+        v = baseline_values()
+        status = {}
+        if tick < rng.randint(10, 40) or rng.random() < 0.08:            # people in rack 1, then leaving
+            v.update({SPEC.sensor_name(1, p, "proximity"): round(rng.uniform(0.06, 1.0), 2) for p in POSITIONS})
+        if 25 <= tick < 50:
+            v.update(fire_readings(2))
+        for name in rng.sample(names, 2):
+            status[name] = rng.choice(["stale", "missing", "good"])
+        acts = actuators({"rack3-door_lock": 1.0} if stuck_door else None)
+        if stuck_door:
+            acts["details"]["rack3-door_lock"]["effective"] = 0.0     # commanded but not effective
+        events = [{"event": "occupants_entered", "rack_id": 3}] if rng.random() < 0.04 else []
+        p = payload(v, tick, status)
+        once.observe_events(events, tick)
+        many.observe_events(events, tick)
+        b1 = once.update(p, acts)
+        for _ in range(rng.randint(1, 8)):
+            bk = many.update(p, acts)
+        assert _belief_key(bk) == _belief_key(b1), tick
+        for r in RACKS:
+            s1, sk = once.racks[r], many.racks[r]
+            assert (s1.zero_streak, s1.fire_quiet_ticks, s1.suspect_until) == \
+                   (sk.zero_streak, sk.fire_quiet_ticks, sk.suspect_until), (tick, r)
+
+
+def test_one_sample_polled_many_times_does_not_verify_a_rack_empty():
+    est = PlantEstimator(SPEC, A)
+    run(est, 5, overrides={SPEC.sensor_name(1, p, "proximity"): 0.9 for p in POSITIONS})
+    p = payload(baseline_values(), 6)
+    for _ in range(50):                                   # 50 polls of the first clear sample
+        b = est.update(p, actuators())
+    assert b.racks[1].occupancy != Occupancy.VERIFIED_EMPTY
+    assert est.racks[1].zero_streak == 1
