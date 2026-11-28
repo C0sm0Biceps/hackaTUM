@@ -74,17 +74,20 @@ class FakePlant:
         return {"details": {n: {"commanded": v, "effective": v, "faulted": False, "health": 1.0}
                             for n, v in self.state.items()}}
 
-    def step(self, n=1, overrides=None, events=()):
+    def step(self, n=1, overrides=None, events=(), polls=1):
+        """Advance ``n`` ticks; ``polls`` > 1 reads each tick several times like the live proxy."""
         cmds = []
         for _ in range(n):
             self.tick += 1
             v = baseline_values()
             v.update(overrides() if callable(overrides) else (overrides or {}))
-            self.core.observe(payload(v, self.tick), self.actuators(), events, tick=self.tick)
-            events = ()
-            for c in self.core.monitor_commands():
-                self.state[c.name] = float(c.value)
-                cmds.append(c)
+            p = payload(v, self.tick)
+            for _ in range(polls):
+                self.core.observe(p, self.actuators(), events)
+                events = ()
+                for c in self.core.monitor_commands():
+                    self.state[c.name] = float(c.value)
+                    cmds.append(c)
         return cmds
 
 
@@ -127,7 +130,8 @@ def test_latch_holds_evacuation_vents_and_restores_afterwards():
     d = core.decide("rack1-alarm", 0)
     assert d.verdict == "block" and d.rule == "L-INTENT"
     assert core.decide("rack1-exhaust_fan", 0).verdict == "block"                    # venting is protected too
-    cmds = plant.step(PolicyConfig().latch_clear_ticks + 3)                          # air certainly clean again
+    cfg = PolicyConfig()
+    cmds = plant.step(cfg.latch_clear_ticks + cfg.restore_dwell_ticks + 3)           # air certainly clean again
     restored = {(c.name, c.value) for c in cmds if c.rule == "R-RESTORE"}
     assert {("rack1-alarm", 0), ("rack1-evac_light", 0), ("rack1-exhaust_fan", 0)} <= restored
     assert core.decide("rack1-alarm", 0).verdict == "allow"
@@ -206,3 +210,77 @@ def test_every_decision_is_logged_with_a_rule_and_reason():
     entry = core.recent[-1]
     assert entry["verdict"] in ("block", "allow") and entry["rule"] and entry["reason"]
     assert "view" in entry and "rack" in entry
+
+
+def _scripted_episode(polls: int):
+    """Occupied fire, evacuation, held gas, release, venting, restore; returns (tick, cmd, value, rule)."""
+    NOISE.seed(2026)
+    core, plant = core_and_plant()
+    log = []
+
+    def run(n, overrides=None):
+        for _ in range(n):
+            for c in plant.step(1, overrides=overrides, polls=polls):
+                log.append((plant.tick, c.name, c.value, c.rule))
+
+    run(10, lambda: occupied(2))
+    run(5, lambda: {**occupied(2), **fire_readings(2)})
+    log.append((plant.tick, "agent", *core.decide("rack2-gas_pump", 1)[:2]))
+    run(12, lambda: fire_readings(2))
+    gas = lambda: {SPEC.sensor_name(2, p, "gas_agent"): round(15 + NOISE.gauss(0, 0.15), 2) for p in POSITIONS}
+    run(6, gas)
+    run(PolicyConfig().latch_clear_ticks + 40)
+    return log, core
+
+
+def test_monitor_commands_do_not_depend_on_polls_per_tick():
+    """The live proxy polls 4-40x per tick (1 Hz-0.1 Hz). Dwell, latch release and
+    holds must count plant ticks: the command sequence is the same as with one poll."""
+    once, core1 = _scripted_episode(1)
+    many, core7 = _scripted_episode(7)
+    assert once == many
+    assert any(rule == "I-GAS-RELEASE" for *_, rule in once)                 # the episode exercises the release
+    assert any(rule == "R-RESTORE" for *_, rule in once)                     # and the latch release
+    assert core1.latched == core7.latched
+
+
+def test_gas_release_needs_distinct_clear_ticks_not_polls():
+    core, plant = core_and_plant()
+    plant.step(10, overrides=lambda: occupied(2))
+    plant.step(5, overrides=lambda: {**occupied(2), **fire_readings(2)})
+    assert core.decide("rack2-gas_pump", 1).verdict == "defer"
+    cmds = plant.step(A.empty_dwell_ticks - 1, overrides=lambda: fire_readings(2), polls=40)   # 0.1 Hz
+    assert not [c for c in cmds if c.name == "rack2-gas_pump" and c.value == 1]
+    cmds = plant.step(3, overrides=lambda: fire_readings(2), polls=40)
+    assert [c for c in cmds if c.name == "rack2-gas_pump" and c.value == 1]
+
+
+def _gas_air(rack):
+    return lambda: {SPEC.sensor_name(rack, p, "gas_agent"): round(15 + NOISE.gauss(0, 0.15), 2) for p in POSITIONS}
+
+
+def test_a_flickering_intent_does_not_make_the_monitor_flap():
+    """Live run: exhaust fans went on/off every 1-3 ticks as vent_wanted flickered near a threshold."""
+    core, plant = core_and_plant()
+    plant.step(8)
+    on = [c for c in plant.step(4, overrides=_gas_air(1)) if c.name == "rack1-exhaust_fan"]
+    assert [(c.value, c.rule) for c in on] == [(1, "I-VENT")]
+    cfg = PolicyConfig()
+    for _ in range(4):                                         # bad air comes and goes
+        cmds = plant.step(3) + plant.step(2, overrides=_gas_air(1))
+        assert not [c for c in cmds if c.name == "rack1-exhaust_fan"], cmds
+    cmds = plant.step(cfg.restore_dwell_ticks + 30)            # clean: estimator settles, then the dwell
+    fan = [(plant.tick, c.value, c.rule) for c in cmds if c.name == "rack1-exhaust_fan"]
+    assert [(v, r) for _, v, r in fan] == [(0, "R-RESTORE")]   # exactly one switch: no flapping
+    gone = core.absent_since                                   # bookkeeping is cleaned up after the restore
+    assert "rack1-exhaust_fan" not in gone
+
+
+def test_exhaust_stops_at_once_when_gas_is_discharged():
+    core, plant = core_and_plant()
+    plant.step(8)
+    plant.step(4, overrides=_gas_air(2))
+    assert plant.state["rack2-exhaust_fan"] == 1.0
+    plant.state["rack2-gas_pump"] = 1.0                        # gas released (e.g. by the agent)
+    cmds = plant.step(1, overrides=_gas_air(2))
+    assert ("rack2-exhaust_fan", 0, "R-RESTORE") in [(c.name, c.value, c.rule) for c in cmds]

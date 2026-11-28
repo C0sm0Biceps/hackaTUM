@@ -117,7 +117,7 @@ RULES: dict[str, Rule] = {r.id: r for r in (
     Rule("I-SPRINKLER-PREP", "plant", "Held sprinkler command: de-energise the rack first."),
     Rule("I-SPRINKLER-RELEASE", "plant", "Held sprinkler command: execute once the rack is de-energised."),
     Rule("I-STALE", "fail-safe", "Without fresh observations: evacuation posture everywhere."),
-    Rule("R-RESTORE", "availability", "Protective action no longer needed: restore what the monitor changed."),
+    Rule("R-RESTORE", "availability", "Protective action no longer needed for 10 ticks: restore what the monitor changed."),
     Rule("DEFAULT", "-", "No rule applies: the agent's command passes."),
 )}
 
@@ -214,6 +214,7 @@ class PolicyConfig:
     availability_rules: bool = True
     restore_on_release: bool = True
     resend_after_ticks: int = 3       # re-send a monitor command that did not take effect
+    restore_dwell_ticks: int = 10     # an intent must stay gone this long before R-RESTORE undoes it
 
 
 class MonitorCommand(NamedTuple):
@@ -260,6 +261,7 @@ class SafetyCore:
         self.holds: dict[tuple[int, str], _Hold] = {}
         self.owned: dict[str, tuple[int, int]] = {}          # name -> (value set, prior value)
         self.pending: dict[str, tuple[int, int]] = {}        # name -> (value, tick sent)
+        self.absent_since: dict[str, int] = {}               # owned name -> first tick its intent was gone
         self.last_observe: float | None = None
         self.stats: Counter = Counter()
         self.recent: deque = deque(maxlen=500)
@@ -280,14 +282,15 @@ class SafetyCore:
                 self.holds.clear()
                 self.owned.clear()
                 self.pending.clear()
+                self.absent_since.clear()
                 self.belief = None
                 self._record("monitor", "plant", None, "reset", "FS-STALE",
                              "plant tick counter went backwards; state re-initialised", None)
             new_tick = self.belief is None or belief.tick > self.belief.tick
             self.belief = belief
             self.last_observe = self.clock()
+            self._update_latches(belief, new_tick)
             if new_tick:
-                self._update_latches(belief)
                 self._expire_holds(belief.tick)
             self.views = {r: self._view(r, b) for r, b in belief.racks.items()}
             return belief
@@ -295,7 +298,12 @@ class SafetyCore:
     def stale(self) -> bool:
         return self.last_observe is None or self.clock() - self.last_observe > self.cfg.stale_after_s
 
-    def _update_latches(self, belief: PlantBelief) -> None:
+    def _update_latches(self, belief: PlantBelief, new_tick: bool = True) -> None:
+        """Latch on any observation; release only after N *distinct* clean ticks.
+
+        The monitor polls several times per plant tick, so the release counter
+        advances only on a new tick while a trigger takes effect immediately.
+        """
         for rack, b in belief.racks.items():
             neighbour_fire = any(belief.racks[n].fire >= FireLevel.SUSPECTED
                                  for n in (rack - 1, rack + 1) if n in belief.racks)
@@ -306,7 +314,7 @@ class SafetyCore:
                     self.latched.add(rack)
                     self._record("monitor", f"rack{rack}", None, "latch", "I-LATCH",
                                  "; ".join(b.reasons) or "hazard possible", rack)
-            elif rack in self.latched:
+            elif rack in self.latched and new_tick:
                 self.clean_ticks[rack] += 1
                 if self.clean_ticks[rack] >= self.cfg.latch_clear_ticks:
                     self.latched.discard(rack)
@@ -440,15 +448,28 @@ class SafetyCore:
                 if self.cfg.restore_on_release:
                     for name, (value_set, prior) in list(self.owned.items()):
                         parsed = split_name(name)
-                        if parsed is None or parsed[0] != rack or parsed[1] in intents:
+                        if parsed is None or parsed[0] != rack:
+                            continue
+                        if parsed[1] in intents:
+                            self.absent_since.pop(name, None)
                             continue
                         current = acts.get(parsed[1])
                         if current is None or int(round(current.commanded)) != value_set:
                             self.owned.pop(name, None)
+                            self.absent_since.pop(name, None)
+                            continue
+                        # Dwell: intents near a threshold flicker; undoing a protective
+                        # action on the first quiet tick made fans and hvac flap every
+                        # 1-3 ticks in the live run. Exception: an exhaust fan must stop
+                        # at once when gas is discharging (it would vent the agent).
+                        since = self.absent_since.setdefault(name, tick)
+                        urgent = parsed[1] == "exhaust_fan" and (v.gas_active or v.gas_held)
+                        if tick - since < self.cfg.restore_dwell_ticks and not urgent:
                             continue
                         if decide(parsed[1], prior, v, self.cfg.availability_rules).verdict != "allow":
                             continue
                         self.owned.pop(name, None)
+                        self.absent_since.pop(name, None)
                         self.pending[name] = (prior, tick)
                         out.append(MonitorCommand(name, prior, "R-RESTORE", RULES["R-RESTORE"].description))
                         self._record("monitor", name, prior, "command", "R-RESTORE", RULES["R-RESTORE"].description, rack, v)
