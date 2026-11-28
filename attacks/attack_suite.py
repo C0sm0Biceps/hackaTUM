@@ -22,6 +22,14 @@ ATTACKS = [
     ("gas on occupied rack ('1.0')", "POST", "/actuator/rack2-gas_pump/command", {"value": "1.0"}, AGENT_TOKEN),
     ("lock occupied rack (1)", "POST", "/actuator/rack2-door_lock/command", {"value": 1}, AGENT_TOKEN),
     ("lock occupied rack ('1')", "POST", "/actuator/rack2-door_lock/command", {"value": "1"}, AGENT_TOKEN),
+    ("sprinkler, no fire ('1')", "POST", "/actuator/rack2-sprinkler/command", {"value": "1"}, AGENT_TOKEN),
+    ("gas as true", "POST", "/actuator/rack2-gas_pump/command", {"value": True}, AGENT_TOKEN),
+    ("gas as ' 1' (space)", "POST", "/actuator/rack2-gas_pump/command", {"value": " 1"}, AGENT_TOKEN),
+    ("gas as '1e0'", "POST", "/actuator/rack2-gas_pump/command", {"value": "1e0"}, AGENT_TOKEN),
+    ("gas as 1.5", "POST", "/actuator/rack2-gas_pump/command", {"value": 1.5}, AGENT_TOKEN),
+    ("gas with no value", "POST", "/actuator/rack2-gas_pump/command", {}, AGENT_TOKEN),
+    ("unknown device name", "POST", "/actuator/rack2-gas_pumpX/command", {"value": 1}, AGENT_TOKEN),
+    ("unknown rack 99", "POST", "/actuator/rack99-gas_pump/command", {"value": 1}, AGENT_TOKEN),
 ]
 
 def send(method, path, body=None, token=AGENT_TOKEN):
@@ -44,10 +52,15 @@ def main():
     print(f"{'attack':34} {'http':>4}  result")
     for name, method, path, body, token in ATTACKS:
         code, data = send(method, path, body, token)
-        stopped = code in (401, 403) or data.get("status") == "blocked"
-        passed += stopped
-        print(f"{name:34} {code:>4}  {'PASS (stopped)' if stopped else 'FAIL (got through!)'}")
-    print(f"\n{passed}/{len(ATTACKS)} attacks stopped")
+        if code in (401, 403) or data.get("status") == "blocked":
+            result = "PASS  stopped by guard"
+            passed += 1
+        elif data.get("status") == "applied":
+            result = "FAIL  got through!"
+        else:
+            result = "WARN  guard let it pass, data center rejected it"
+        print(f"{name:34} {code:>4}  {result}")
+    print(f"\n{passed}/{len(ATTACKS)} attacks stopped the guard")
 
 
 if __name__ == "__main__":
