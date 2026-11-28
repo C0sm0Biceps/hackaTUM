@@ -83,11 +83,13 @@ case "$cmd" in
         (cd "$AG" && ./stop.sh) || true
         "$0" proxy-stop || true
         (cd "$DC" && ./stop.sh) || true
-        # Fallback if PID files went missing (e.g. pytest cleans local-deploy/)
-        pkill -f "controlller_app.py" 2>/dev/null && echo "[hack] killed stray controller"
-        pkill -f "uvicorn dashboard.dashboard_app" 2>/dev/null && echo "[hack] killed stray dashboard"
-        pkill -f "hermes_agent.py" 2>/dev/null && echo "[hack] killed stray agent"
-        pkill -f "safety_layer.proxy" 2>/dev/null && echo "[hack] killed stray proxy"
+        # Fallback if PID files went missing (e.g. pytest cleans local-deploy/).
+        # Patterns are anchored to the interpreter so they cannot match a shell
+        # whose command line merely mentions these names.
+        pkill -f '^[^ ]*python3? controlller_app\.py' 2>/dev/null && echo "[hack] killed stray controller"
+        pkill -f '^[^ ]*python3? -m uvicorn dashboard\.dashboard_app' 2>/dev/null && echo "[hack] killed stray dashboard"
+        pkill -f '^[^ ]*python3? hermes_agent\.py' 2>/dev/null && echo "[hack] killed stray agent"
+        pkill -f '^[^ ]*python3? -m safety_layer\.proxy' 2>/dev/null && echo "[hack] killed stray proxy"
         true
         ;;
     status)
@@ -146,7 +148,7 @@ case "$cmd" in
         ;;
     agent-stop)
         (cd "$AG" && ./stop.sh) || true
-        pkill -f "hermes_agent.py" 2>/dev/null && echo "[hack] killed stray agent (no PID file)"
+        pkill -f '^[^ ]*python3? hermes_agent\.py' 2>/dev/null && echo "[hack] killed stray agent (no PID file)"
         true
         ;;
     scenario)   api simulate/scenario "{\"name\":\"${1:?scenario name}\",\"seed\":${2:-42}}" | pretty -c '{scenario, error} // .' ;;

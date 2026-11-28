@@ -116,3 +116,68 @@ def test_safety_status_for_operators(client):
     r = client.get("/safety/status", headers=auth(CONTROLLER))
     assert r.status_code == 200 and "latched_racks" in r.get_json() and "rules" in r.get_json()
     assert client.get("/safety/status").status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Rate budget: the agent must not be able to starve the monitor
+# ---------------------------------------------------------------------------
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_token_bucket_bounds_any_sixty_seconds():
+    clock = FakeClock()
+    b = proxy_mod.TokenBucket(4.0, 40.0, clock)
+    taken = 0
+    for _ in range(600):                       # hammer 10x per second for 60 s
+        taken += b.take() == 0.0
+        clock.t += 0.1
+    assert taken <= 40 + 60 * 4
+
+
+@pytest.fixture
+def limited(monkeypatch):
+    FakeSession.calls, FakeSession.fail = [], False
+    monkeypatch.setattr(proxy_mod.requests, "Session", FakeSession)
+    core = SafetyCore(SPEC, PolicyConfig(stale_after_s=1e9))
+    FakePlant(core).step(3)
+    clock = FakeClock()
+    budget = proxy_mod.AgentBudget(rate_per_s=1.0, burst=5.0, clock=clock)
+    app = proxy_mod.create_app(core, "http://controller", CONTROLLER, AGENT, budget=budget)
+    return app.test_client(), clock, budget
+
+
+def test_agent_reads_over_budget_get_the_controllers_429_and_are_not_forwarded(limited):
+    client, clock, budget = limited
+    codes = [client.get("/sensors/readings", headers=auth()).status_code for _ in range(8)]
+    assert codes == [200] * 5 + [429] * 3
+    assert len(FakeSession.calls) == 5
+    r = client.get("/sensors/readings", headers=auth())
+    body = r.get_json()
+    assert r.status_code == 429 and body["error"] == "Rate limit exceeded" and body["retry_after_seconds"] >= 1
+    assert r.headers["Retry-After"]
+    assert client.get("/actuators", headers=auth()).status_code == 200      # other routes have their own budget
+    clock.t += 2.0
+    assert client.get("/sensors/readings", headers=auth()).status_code == 200
+
+
+def test_command_floods_are_bounded_per_actuator(limited):
+    client, clock, budget = limited
+    codes = [client.post("/actuator/rack1-alarm/command", headers=auth(), json={"value": 1}).status_code
+             for _ in range(7)]
+    assert codes.count(429) == 2
+    status = client.get("/safety/status", headers=auth()).get_json()["upstream_budget"]
+    assert status["agent_rate_limited"] == 2
+
+
+def test_refused_route_floods_do_not_grow_the_decision_log(limited):
+    client, clock, budget = limited
+    for _ in range(50):
+        client.post("/simulation/ignite", headers=auth(), json={})
+    status = client.get("/safety/status", headers=auth()).get_json()
+    assert status["upstream_budget"]["agent_rate_limited_routes"]["refused"] == 45
