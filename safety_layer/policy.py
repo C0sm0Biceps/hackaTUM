@@ -118,8 +118,10 @@ RULES: dict[str, Rule] = {r.id: r for r in (
     Rule("I-SPRINKLER-RELEASE", "plant", "Held sprinkler command: execute once the rack is de-energised."),
     Rule("I-STALE", "fail-safe", "Without fresh observations: evacuation posture everywhere."),
     Rule("R-RESTORE", "availability", "Protective action no longer needed for 10 ticks: restore what the monitor changed."),
+    Rule("FS-NAME", "fail-safe", "Only actuators that exist in the plant are accepted; unknown names are refused."),
+    Rule("FS-VALUE", "fail-safe", "Only the exact values 0 and 1 are accepted; anything else is refused."),
     Rule("DEFAULT", "-", "No rule applies: the agent's command passes."),
-)}
+    )}
 
 
 # ---------------------------------------------------------------------------
@@ -384,15 +386,19 @@ class SafetyCore:
             try:
                 parsed = split_name(name)
                 if parsed is None or parsed[0] not in self.spec.racks:
-                    d = Decision("allow", "DEFAULT", "not a known actuator; the controller validates it")
+                    d = Decision("block", "FS-NAME", f"{name!r} is not a known actuator")                    
                     self._record(source, name, value, d.verdict, d.rule, d.reason, None)
                     return d
                 rack, atype = parsed
-                if value not in (0, 1, 0.0, 1.0, True, False):
-                    d = Decision("allow", "DEFAULT", "non-binary value; the controller rejects it")
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    number = None
+                if number not in (0.0, 1.0):
+                    d = Decision("block", "FS-VALUE", f"value {value!r} is not exactly 0 or 1")
                     self._record(source, name, value, d.verdict, d.rule, d.reason, rack)
                     return d
-                value = int(value)
+                value = int(number)
                 hold = self.holds.get((rack, atype))
                 if hold is not None and hold.value != value:
                     del self.holds[(rack, atype)]          # the agent changed its mind
