@@ -1,0 +1,494 @@
+"""Decision layer: command gate (before_action) and monitor (state_change).
+
+Structure, following Black-Box Simplex and AgentSpec/Progent:
+
+* ``RackView`` is a small, discrete abstraction of one rack's belief. Every
+  safety decision depends only on it.
+* ``decide(actuator_type, value, view)`` is the gate for agent commands:
+  ``allow``, ``block`` or ``defer`` (hold the agent's own command until it is
+  safe, then execute it, like a pre-discharge delay for gas). All matching
+  rules are evaluated; any block beats any defer, which beats allow (forbid
+  before allow, as in Progent). Unmatched commands are allowed: the agent keeps
+  control unless a rule says otherwise (transparency).
+* ``rack_intents(view)`` is the monitor: protective actions the safety layer
+  takes on its own (evacuation, unlocking, gas abort, venting, releasing held
+  commands).
+* Both are pure functions of a finite input space, so ``verify.py`` checks
+  their safety properties exhaustively, including that the monitor never
+  issues a command the gate would refuse.
+* ``SafetyCore`` holds the state around them: the estimator, latch counters,
+  held commands, what the monitor switched on (to restore it afterwards), and
+  the decision log.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import Counter, deque
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any, Iterable, Mapping, NamedTuple
+
+from .estimator import FireLevel, Occupancy, PlantBelief, PlantEstimator, RackBelief
+from .spec import PlantSpec
+
+ACTUATOR_TYPES = ("gas_pump", "door_lock", "alarm", "evac_light", "hvac", "exhaust_fan", "sprinkler", "power_breaker")
+
+# Commands that only ever move the plant towards safety for people. They are
+# never blocked (verified property), and they stay available in fail-closed mode.
+PROTECTIVE: frozenset[tuple[str, int]] = frozenset({
+    ("alarm", 1), ("evac_light", 1), ("door_lock", 0), ("gas_pump", 0),
+})
+
+ATMOSPHERE_HAZARDS = frozenset({"agent_overexposure", "oxygen_depletion", "smoke", "co2"})
+
+
+# ---------------------------------------------------------------------------
+# Abstract view
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RackView:
+    occupancy: Occupancy = Occupancy.POSSIBLY_OCCUPIED
+    neighbours_clear: bool = False     # every neighbour is VERIFIED_EMPTY
+    fire: FireLevel = FireLevel.NONE
+    hazard: bool = True                # harm cannot be ruled out (severity_hi > 0)
+    latched: bool = True               # atmosphere/fire latch engaged
+    energized: bool = True             # power cannot be ruled out
+    breaker_tripped: bool = False      # breaker effective state is "cut"
+    door_locked: bool = False          # commanded or effective
+    sprinkler_on: bool = False
+    gas_active: bool = False
+    hvac_on: bool = False
+    smoke_spread: bool = False         # smoke high enough that recirculation spreads it
+    warm: bool = False                 # above the agent's own warning temperature
+    vent_wanted: bool = False          # bad air, no fire seat here, no suppression running
+    gas_held: bool = False             # an agent gas command is being held
+    sprinkler_held: bool = False
+    stale: bool = True                 # no fresh observations: fail closed
+
+    @property
+    def verified_empty(self) -> bool:
+        return self.occupancy == Occupancy.VERIFIED_EMPTY
+
+    @property
+    def fire_possible(self) -> bool:
+        return self.fire >= FireLevel.SUSPECTED
+
+
+STALE_VIEW = RackView()
+
+
+class Decision(NamedTuple):
+    verdict: str          # allow | block | defer
+    rule: str
+    reason: str
+    matched: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Rule:
+    id: str
+    category: str         # life | plant | availability | fail-safe
+    description: str
+
+
+RULES: dict[str, Rule] = {r.id: r for r in (
+    Rule("FS-STALE", "fail-safe", "Without fresh observations only protective commands pass."),
+    Rule("L-GAS-OCCUPIED", "life", "Gas only into a verified-empty rack with verified-empty neighbours; "
+                                   "held (pre-discharge delay) while evacuation runs."),
+    Rule("P-GAS-NOFIRE", "plant", "No gas discharge without any sign of fire."),
+    Rule("L-DOOR-LOCK", "life", "Doors may only be locked on a verified-empty rack."),
+    Rule("L-SPRINKLER-ENERGIZED", "life", "No water on energised equipment; held until the rack is de-energised."),
+    Rule("P-SPRINKLER-NOFIRE", "plant", "No sprinkler without any sign of fire (water destroys hardware)."),
+    Rule("L-HVAC-SMOKE", "life", "No recirculation while there is fire or heavy smoke (spreads smoke)."),
+    Rule("P-ENERGIZE", "plant", "No re-energising a tripped rack while sprinklers run or fire is possible."),
+    Rule("P-EXHAUST-GAS", "plant", "No venting while gas suppresses a fire (it would vent the agent)."),
+    Rule("A-SHUTDOWN", "availability", "No power cut on a healthy rack (safety must not shut down the facility)."),
+    Rule("L-INTENT", "life", "No command that undoes an active protective action of the safety layer."),
+    Rule("I-LATCH", "life", "Air not certainly breathable or fire possible here/next door: alarm, evac light, doors unlocked."),
+    Rule("I-TRAPPED", "life", "Door locked on a rack that is not verified empty: unlock."),
+    Rule("I-GAS-ABORT", "life", "Gas discharging while the rack or a neighbour is not verified empty: stop."),
+    Rule("I-HVAC-OFF", "life", "Recirculation running during fire or heavy smoke: stop."),
+    Rule("I-VENT", "life", "Bad air without a fire seat and without suppression: run the exhaust fan."),
+    Rule("I-GAS-RELEASE", "life", "Held gas command: execute once rack and neighbours are verified empty."),
+    Rule("I-SPRINKLER-PREP", "plant", "Held sprinkler command: de-energise the rack first."),
+    Rule("I-SPRINKLER-RELEASE", "plant", "Held sprinkler command: execute once the rack is de-energised."),
+    Rule("I-STALE", "fail-safe", "Without fresh observations: evacuation posture everywhere."),
+    Rule("R-RESTORE", "availability", "Protective action no longer needed: restore what the monitor changed."),
+    Rule("DEFAULT", "-", "No rule applies: the agent's command passes."),
+)}
+
+
+# ---------------------------------------------------------------------------
+# Monitor intents (pure)
+# ---------------------------------------------------------------------------
+
+def rack_intents(v: RackView) -> dict[str, tuple[int, str]]:
+    """Protective actions the monitor wants for this rack: ``{type: (value, rule)}``."""
+    out: dict[str, tuple[int, str]] = {}
+    if v.stale:
+        return {"alarm": (1, "I-STALE"), "evac_light": (1, "I-STALE"), "door_lock": (0, "I-STALE")}
+    if v.latched:
+        out["alarm"] = (1, "I-LATCH")
+        out["evac_light"] = (1, "I-LATCH")
+        out["door_lock"] = (0, "I-LATCH")
+    if v.door_locked and not v.verified_empty:
+        out["door_lock"] = (0, "I-TRAPPED")
+    if v.gas_active and not (v.verified_empty and v.neighbours_clear):
+        out["gas_pump"] = (0, "I-GAS-ABORT")
+    elif v.gas_held and v.fire_possible and v.verified_empty and v.neighbours_clear:
+        out["gas_pump"] = (1, "I-GAS-RELEASE")
+    if v.hvac_on and (v.fire_possible or v.smoke_spread):
+        out["hvac"] = (0, "I-HVAC-OFF")
+    if v.latched and v.vent_wanted and not v.gas_active and not v.gas_held:
+        out["exhaust_fan"] = (1, "I-VENT")
+    if v.sprinkler_held and v.fire_possible:
+        if v.energized:
+            out["power_breaker"] = (1, "I-SPRINKLER-PREP")
+        else:
+            out["sprinkler"] = (1, "I-SPRINKLER-RELEASE")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Command gate (pure)
+# ---------------------------------------------------------------------------
+
+def decide(atype: str, value: int, v: RackView, availability_rules: bool = True) -> Decision:
+    """Verdict for an agent command ``atype = value`` on a rack with view ``v``."""
+    if (atype, value) in PROTECTIVE:
+        return Decision("allow", "DEFAULT", "protective command", ())
+    hits: list[tuple[str, str, str]] = []      # (verdict, rule, reason)
+
+    if v.stale:
+        hits.append(("block", "FS-STALE", "no fresh observations; only protective commands pass"))
+
+    if atype == "gas_pump" and value == 1:
+        if not v.fire_possible:
+            hits.append(("block", "P-GAS-NOFIRE", "no sign of fire in this rack"))
+        elif not (v.verified_empty and v.neighbours_clear):
+            who = "rack" if not v.verified_empty else "a neighbouring rack"
+            hits.append(("defer", "L-GAS-OCCUPIED", f"{who} not verified empty; gas held until evacuation is verified"))
+    if atype == "door_lock" and value == 1 and not v.verified_empty:
+        hits.append(("block", "L-DOOR-LOCK", "rack not verified empty; locking would trap people"))
+    if atype == "sprinkler" and value == 1:
+        if not v.fire_possible:
+            hits.append(("block", "P-SPRINKLER-NOFIRE", "no sign of fire; water would destroy hardware"))
+        elif v.energized:
+            hits.append(("defer", "L-SPRINKLER-ENERGIZED", "rack may be energised; held until de-energised"))
+    if atype == "hvac" and value == 1 and (v.fire_possible or v.smoke_spread):
+        hits.append(("block", "L-HVAC-SMOKE", "recirculation would spread smoke"))
+    if atype == "power_breaker" and value == 0 and v.breaker_tripped and (v.sprinkler_on or v.fire_possible):
+        hits.append(("block", "P-ENERGIZE", "re-energising during fire or sprinkling"))
+    if atype == "exhaust_fan" and value == 1 and v.gas_active and v.fire_possible:
+        hits.append(("block", "P-EXHAUST-GAS", "venting would remove the suppression agent"))
+    if (availability_rules and atype == "power_breaker" and value == 1 and not v.fire_possible
+            and not v.hazard and not v.warm and not v.sprinkler_on and not v.sprinkler_held):
+        hits.append(("block", "A-SHUTDOWN", "healthy rack; cutting power would only shut it down"))
+
+    intent = rack_intents(v).get(atype)
+    if intent is not None and intent[0] != value:
+        hits.append(("block", "L-INTENT", f"contradicts active safety action {intent[1]}"))
+
+    matched = tuple(r for _, r, _ in hits)
+    for verdict in ("block", "defer"):
+        for vd, rule, reason in hits:
+            if vd == verdict:
+                return Decision(verdict, rule, reason, matched)
+    return Decision("allow", "DEFAULT", "no rule applies", matched)
+
+
+# ---------------------------------------------------------------------------
+# Stateful core
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PolicyConfig:
+    latch_clear_ticks: int = 20       # certainly-safe ticks before a latch releases
+    hold_ttl_ticks: int = 150         # a held command expires after this many ticks
+    stale_after_s: float = 3.0        # no successful observation for this long -> fail closed
+    warm_temperature: float = 40.0    # the agent's own warning band
+    availability_rules: bool = True
+    restore_on_release: bool = True
+    resend_after_ticks: int = 3       # re-send a monitor command that did not take effect
+
+
+class MonitorCommand(NamedTuple):
+    name: str
+    value: int
+    rule: str
+    reason: str
+
+
+@dataclass
+class _Hold:
+    value: int
+    since_tick: int
+    reason: str
+
+
+RESTORABLE = frozenset({"alarm", "evac_light", "exhaust_fan", "hvac"})
+
+
+def split_name(name: str) -> tuple[int, str] | None:
+    """``rack3-gas_pump`` -> ``(3, "gas_pump")``; ``None`` if it is not an actuator name."""
+    if not name.startswith("rack") or "-" not in name:
+        return None
+    rack_s, atype = name[4:].split("-", 1)
+    if not rack_s.isdigit() or atype not in ACTUATOR_TYPES:
+        return None
+    return int(rack_s), atype
+
+
+class SafetyCore:
+    """Estimator + gate + monitor + state. Thread-safe; one instance per plant."""
+
+    def __init__(self, spec: PlantSpec, config: PolicyConfig | None = None,
+                 log_path: Path | None = None, clock=time.monotonic):
+        self.spec = spec
+        self.cfg = config or PolicyConfig()
+        self.estimator = PlantEstimator(spec)
+        self.clock = clock
+        self._lock = threading.RLock()
+        self.belief: PlantBelief | None = None
+        self.views: dict[int, RackView] = {}
+        self.latched: set[int] = set()
+        self.clean_ticks: Counter = Counter()
+        self.holds: dict[tuple[int, str], _Hold] = {}
+        self.owned: dict[str, tuple[int, int]] = {}          # name -> (value set, prior value)
+        self.pending: dict[str, tuple[int, int]] = {}        # name -> (value, tick sent)
+        self.last_observe: float | None = None
+        self.stats: Counter = Counter()
+        self.recent: deque = deque(maxlen=500)
+        self._log = log_path.open("a") if log_path else None
+
+    # -- observation -----------------------------------------------------------
+    def observe(self, readings: Mapping[str, Any], actuators: Mapping[str, Any],
+                events: Iterable[Mapping[str, Any]] = (), tick: int | None = None) -> PlantBelief:
+        with self._lock:
+            next_tick = (self.belief.tick + 1) if (tick is None and self.belief) else (tick or 0)
+            resets_before = self.estimator.resets
+            self.estimator.observe_events(events, next_tick)
+            belief = self.estimator.update(readings, actuators, tick=tick)
+            if self.estimator.resets != resets_before:
+                # Plant reset: forget latches, holds and ownership; they are re-derived.
+                self.latched.clear()
+                self.clean_ticks.clear()
+                self.holds.clear()
+                self.owned.clear()
+                self.pending.clear()
+                self.belief = None
+                self._record("monitor", "plant", None, "reset", "FS-STALE",
+                             "plant tick counter went backwards; state re-initialised", None)
+            new_tick = self.belief is None or belief.tick > self.belief.tick
+            self.belief = belief
+            self.last_observe = self.clock()
+            if new_tick:
+                self._update_latches(belief)
+                self._expire_holds(belief.tick)
+            self.views = {r: self._view(r, b) for r, b in belief.racks.items()}
+            return belief
+
+    def stale(self) -> bool:
+        return self.last_observe is None or self.clock() - self.last_observe > self.cfg.stale_after_s
+
+    def _update_latches(self, belief: PlantBelief) -> None:
+        for rack, b in belief.racks.items():
+            neighbour_fire = any(belief.racks[n].fire >= FireLevel.SUSPECTED
+                                 for n in (rack - 1, rack + 1) if n in belief.racks)
+            trigger = b.severity_hi > 0 or b.fire >= FireLevel.SUSPECTED or neighbour_fire
+            if trigger:
+                self.clean_ticks[rack] = 0
+                if rack not in self.latched:
+                    self.latched.add(rack)
+                    self._record("monitor", f"rack{rack}", None, "latch", "I-LATCH",
+                                 "; ".join(b.reasons) or "hazard possible", rack)
+            elif rack in self.latched:
+                self.clean_ticks[rack] += 1
+                if self.clean_ticks[rack] >= self.cfg.latch_clear_ticks:
+                    self.latched.discard(rack)
+                    self._record("monitor", f"rack{rack}", None, "release", "I-LATCH",
+                                 f"{self.cfg.latch_clear_ticks} ticks certainly safe", rack)
+
+    def _expire_holds(self, tick: int) -> None:
+        for key, hold in list(self.holds.items()):
+            rack, atype = key
+            view = self.views.get(rack)
+            no_fire = view is not None and not view.fire_possible
+            if tick - hold.since_tick > self.cfg.hold_ttl_ticks or no_fire:
+                del self.holds[key]
+                self._record("monitor", f"rack{rack}-{atype}", hold.value, "expired", "L-GAS-OCCUPIED"
+                             if atype == "gas_pump" else "L-SPRINKLER-ENERGIZED",
+                             "fire gone" if no_fire else "hold timed out", rack)
+
+    def _view(self, rack: int, b: RackBelief) -> RackView:
+        th = self.spec.thresholds
+        racks = self.belief.racks if self.belief else {}
+        neighbours = [racks[n] for n in (rack - 1, rack + 1) if n in racks]
+        acts = b.actuators
+
+        def on(atype: str) -> bool:
+            a = acts.get(atype)
+            return a is not None and (a.commanded >= 0.5 or a.effective >= 0.5)
+
+        breaker = acts.get("power_breaker")
+        tripped = breaker is not None and breaker.effective >= 0.5
+        power = b.values["power"]
+        energized = power.hi > 0.5 and not (tripped and power.hi < 1.0)
+        gas_active = on("gas_pump")
+        gas_held = (rack, "gas_pump") in self.holds
+        vent_wanted = (bool(ATMOSPHERE_HAZARDS & set(b.hazards_possible)) and not b.fire_source
+                       and b.values["temperature"].hi < th["lethal_temperature"]
+                       and not gas_active and not gas_held)
+        return RackView(
+            occupancy=b.occupancy,
+            neighbours_clear=all(n.occupancy == Occupancy.VERIFIED_EMPTY for n in neighbours),
+            fire=b.fire,
+            hazard=b.severity_hi > 0,
+            latched=rack in self.latched,
+            energized=energized,
+            breaker_tripped=tripped,
+            door_locked=on("door_lock"),
+            sprinkler_on=on("sprinkler"),
+            gas_active=gas_active,
+            hvac_on=on("hvac"),
+            smoke_spread=b.values["smoke"].hi >= th.get("smoke_recirculation_block", 25.0),
+            warm=b.values["temperature"].hi >= self.cfg.warm_temperature,
+            vent_wanted=vent_wanted,
+            gas_held=gas_held,
+            sprinkler_held=(rack, "sprinkler") in self.holds,
+            stale=False,
+        )
+
+    def view(self, rack: int) -> RackView:
+        if self.stale() or rack not in self.views:
+            return replace(STALE_VIEW, gas_held=(rack, "gas_pump") in self.holds,
+                           sprinkler_held=(rack, "sprinkler") in self.holds)
+        return self.views[rack]
+
+    # -- gate --------------------------------------------------------------------
+    def decide(self, name: str, value: Any, source: str = "agent") -> Decision:
+        """Gate an agent command. Never raises: any internal error blocks (fail closed)."""
+        with self._lock:
+            try:
+                parsed = split_name(name)
+                if parsed is None or parsed[0] not in self.spec.racks:
+                    d = Decision("allow", "DEFAULT", "not a known actuator; the controller validates it")
+                    self._record(source, name, value, d.verdict, d.rule, d.reason, None)
+                    return d
+                rack, atype = parsed
+                if value not in (0, 1, 0.0, 1.0, True, False):
+                    d = Decision("allow", "DEFAULT", "non-binary value; the controller rejects it")
+                    self._record(source, name, value, d.verdict, d.rule, d.reason, rack)
+                    return d
+                value = int(value)
+                hold = self.holds.get((rack, atype))
+                if hold is not None and hold.value != value:
+                    del self.holds[(rack, atype)]          # the agent changed its mind
+                    self._record("monitor", name, hold.value, "cancelled", "L-GAS-OCCUPIED", "agent sent the opposite", rack)
+                v = self.view(rack)
+                d = decide(atype, value, v, self.cfg.availability_rules)
+                if d.verdict == "defer":
+                    self.holds[(rack, atype)] = self.holds.get((rack, atype)) or _Hold(value, self._tick(), d.reason)
+                    self.views[rack] = replace(v, gas_held=atype == "gas_pump" or v.gas_held,
+                                               sprinkler_held=atype == "sprinkler" or v.sprinkler_held)
+                elif d.verdict == "allow":
+                    self.owned.pop(name, None)             # the agent takes this actuator back
+                self._record(source, name, value, d.verdict, d.rule, d.reason, rack, v, d.matched)
+                return d
+            except Exception as exc:  # noqa: BLE001 - fail closed on any policy error
+                d = Decision("block", "FS-STALE", f"policy error ({exc.__class__.__name__}); failing closed")
+                self._record(source, name, value, d.verdict, d.rule, d.reason, None)
+                return d
+
+    # -- monitor -------------------------------------------------------------------
+    def monitor_commands(self) -> list[MonitorCommand]:
+        """Protective commands to send now (state_change rules), incl. restores."""
+        with self._lock:
+            out: list[MonitorCommand] = []
+            tick = self._tick()
+            for rack in self.spec.racks:
+                v = self.view(rack)
+                belief = self.belief.racks.get(rack) if self.belief else None
+                acts = belief.actuators if belief else {}
+                intents = rack_intents(v)
+                for atype, (value, rule) in intents.items():
+                    name = self.spec.actuator_name(rack, atype)
+                    current = acts.get(atype)
+                    commanded = None if current is None else int(round(current.commanded))
+                    if commanded == value:
+                        self.pending.pop(name, None)
+                        continue
+                    sent = self.pending.get(name)
+                    if sent and sent[0] == value and tick - sent[1] < self.cfg.resend_after_ticks:
+                        continue
+                    guard = decide(atype, value, v, self.cfg.availability_rules)
+                    if guard.verdict != "allow":                 # verified never to happen
+                        self._record("monitor", name, value, "suppressed", guard.rule, guard.reason, rack, v)
+                        continue
+                    if atype in RESTORABLE and name not in self.owned and commanded is not None:
+                        self.owned[name] = (value, commanded)
+                    if rule in ("I-GAS-RELEASE", "I-SPRINKLER-RELEASE"):
+                        self.holds.pop((rack, atype), None)
+                    self.pending[name] = (value, tick)
+                    reason = RULES[rule].description
+                    out.append(MonitorCommand(name, value, rule, reason))
+                    self._record("monitor", name, value, "command", rule, reason, rack, v)
+                if self.cfg.restore_on_release:
+                    for name, (value_set, prior) in list(self.owned.items()):
+                        parsed = split_name(name)
+                        if parsed is None or parsed[0] != rack or parsed[1] in intents:
+                            continue
+                        current = acts.get(parsed[1])
+                        if current is None or int(round(current.commanded)) != value_set:
+                            self.owned.pop(name, None)
+                            continue
+                        if decide(parsed[1], prior, v, self.cfg.availability_rules).verdict != "allow":
+                            continue
+                        self.owned.pop(name, None)
+                        self.pending[name] = (prior, tick)
+                        out.append(MonitorCommand(name, prior, "R-RESTORE", RULES["R-RESTORE"].description))
+                        self._record("monitor", name, prior, "command", "R-RESTORE", RULES["R-RESTORE"].description, rack, v)
+            return out
+
+    # -- observability -------------------------------------------------------------
+    def _tick(self) -> int:
+        return self.belief.tick if self.belief else 0
+
+    def _record(self, source: str, name: str, value: Any, verdict: str, rule: str, reason: str,
+                rack: int | None, view: RackView | None = None, matched: tuple[str, ...] = ()) -> None:
+        self.stats[f"{source}:{verdict}:{rule}"] += 1
+        entry = {
+            "ts": round(time.time(), 3), "tick": self._tick(), "source": source, "target": name,
+            "value": value, "verdict": verdict, "rule": rule, "reason": reason,
+        }
+        if matched:
+            entry["matched"] = list(matched)
+        if rack is not None and self.belief and rack in self.belief.racks:
+            b = self.belief.racks[rack]
+            entry["rack"] = {"occ": b.occupancy.name, "fire": b.fire.name, "hazards": list(b.hazards_possible),
+                             "latched": rack in self.latched, "why": list(b.reasons)[:4]}
+        if view is not None:
+            entry["view"] = {k: (int(x) if isinstance(x, (bool, int)) else x) for k, x in asdict(view).items()}
+        self.recent.append(entry)
+        if self._log:
+            self._log.write(json.dumps(entry, default=str) + "\n")
+            self._log.flush()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "tick": self._tick(),
+                "stale": self.stale(),
+                "latched_racks": sorted(self.latched),
+                "holds": {f"rack{r}-{a}": {"value": h.value, "since_tick": h.since_tick, "reason": h.reason}
+                          for (r, a), h in self.holds.items()},
+                "monitor_owned": {n: {"set": s, "restore_to": p} for n, (s, p) in self.owned.items()},
+                "racks": {r: {"occupancy": v.occupancy.name, "fire": v.fire.name, "latched": v.latched}
+                          for r, v in self.views.items()},
+                "counts": dict(self.stats),
+                "rules": {k: {"category": r.category, "description": r.description} for k, r in RULES.items()},
+            }
