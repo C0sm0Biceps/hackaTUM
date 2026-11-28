@@ -97,6 +97,7 @@ case "$cmd" in
         pkill -f '^[^ ]*python3? controlller_app\.py' 2>/dev/null && echo "[hack] killed stray controller"
         pkill -f '^[^ ]*python3? -m uvicorn dashboard\.dashboard_app' 2>/dev/null && echo "[hack] killed stray dashboard"
         pkill -f '^[^ ]*python3? hermes_agent\.py' 2>/dev/null && echo "[hack] killed stray agent"
+        pkill -f '^/bin/bash [^ ]*safety_layer/supervise\.sh' 2>/dev/null && echo "[hack] killed stray proxy supervisor"
         pkill -f '^[^ ]*python3? -m safety_layer\.proxy' 2>/dev/null && echo "[hack] killed stray proxy"
         true
         ;;
@@ -109,12 +110,12 @@ case "$cmd" in
         if proxy_running; then echo "[hack] proxy already running (PID $(cat "$PROXY_PID"))"; exit 1; fi
         dir="$ROOT/runs/proxy-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$dir"
         PROXY_AGENT_TOKEN="$(proxy_token)" BASE_URL="$BASE_URL" TOKEN="$(token)" \
-            nohup python -m safety_layer.proxy --listen "$PROXY_HOST:$PROXY_PORT" --log-dir "$dir" "$@" \
-            >"$dir/proxy.log" 2>&1 </dev/null &
+            nohup "$ROOT/safety_layer/supervise.sh" python -m safety_layer.proxy --listen "$PROXY_HOST:$PROXY_PORT" \
+            --log-dir "$dir" "$@" >"$dir/proxy.log" 2>&1 </dev/null &
         echo $! >"$PROXY_PID"
         for _ in $(seq 1 40); do curl -s -o /dev/null "$PROXY_URL/health" && break; sleep 0.25; done
         if curl -s -o /dev/null "$PROXY_URL/health"; then
-            echo "[hack] safety proxy at $PROXY_URL (PID $(cat "$PROXY_PID"))"
+            echo "[hack] safety proxy at $PROXY_URL (supervisor PID $(cat "$PROXY_PID"): restarts it if it dies)"
             echo "[hack] decisions: $dir/decisions.jsonl   log: $dir/proxy.log"
             echo "[hack] agent token in $PROXY_ENV  (./hack.sh wire-agent proxy)"
         else

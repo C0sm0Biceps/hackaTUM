@@ -216,6 +216,7 @@ class PolicyConfig:
     gap_clear_ticks: int = 3          # the same for a latch raised only by a brief data gap
     hold_ttl_ticks: int = 150         # a held command expires after this many ticks
     stale_after_s: float = 3.0        # no successful observation for this long -> fail closed
+    stale_resend_s: float = 1.0       # while stale, re-send the evacuation posture at most this often
     warm_temperature: float = 40.0    # the agent's own warning band
     availability_rules: bool = True
     restore_on_release: bool = True
@@ -269,6 +270,8 @@ class SafetyCore:
         self.holds: dict[tuple[int, str], _Hold] = {}
         self.owned: dict[str, tuple[int, int]] = {}          # name -> (value set, prior value)
         self.pending: dict[str, tuple[int, int]] = {}        # name -> (value, tick sent)
+        self.stale_sent: dict[str, float] = {}               # name -> clock() of the last send while stale
+        self.undelivered: dict[str, tuple[int, str]] = {}    # name -> (value, rule) of a failed or unconfirmed send
         self.absent_since: dict[str, int] = {}               # owned name -> first tick its intent was gone
         self.last_observe: float | None = None
         self.stats: Counter = Counter()
@@ -293,16 +296,19 @@ class SafetyCore:
                 self.owned.clear()
                 self.pending.clear()
                 self.absent_since.clear()
+                self.undelivered.clear()
                 self.belief = None
                 self._record("monitor", "plant", None, "reset", "FS-STALE",
                              "plant tick counter went backwards; state re-initialised", None)
             new_tick = self.belief is None or belief.tick > self.belief.tick
             self.belief = belief
             self.last_observe = self.clock()
+            self.stale_sent.clear()
             self._update_latches(belief, new_tick)
             if new_tick:
                 self._expire_holds(belief.tick)
             self.views = {r: self._view(r, b) for r, b in belief.racks.items()}
+            self._settle_deliveries(belief)
             return belief
 
     def stale(self) -> bool:
@@ -496,7 +502,16 @@ class SafetyCore:
                         self.pending.pop(name, None)
                         continue
                     sent = self.pending.get(name)
-                    if sent and sent[0] == value and tick - sent[1] < self.cfg.resend_after_ticks:
+                    first_stale_send = False
+                    if self.stale():
+                        # No fresh data, so the plant tick does not advance and the
+                        # tick-based resend below would never fire: throttle by time.
+                        last = self.stale_sent.get(name)
+                        if last is not None and self.clock() - last < self.cfg.stale_resend_s:
+                            continue
+                        first_stale_send = last is None
+                        self.stale_sent[name] = self.clock()
+                    elif sent and sent[0] == value and tick - sent[1] < self.cfg.resend_after_ticks:
                         continue
                     guard = decide(atype, value, v, self.cfg.availability_rules)
                     if guard.verdict != "allow":                 # verified never to happen
@@ -509,7 +524,8 @@ class SafetyCore:
                     self.pending[name] = (value, tick)
                     reason = RULES[rule].description
                     out.append(MonitorCommand(name, value, rule, reason))
-                    self._record("monitor", name, value, "command", rule, reason, rack, v)
+                    if first_stale_send or name not in self.stale_sent:     # log a stale re-send once
+                        self._record("monitor", name, value, "command", rule, reason, rack, v)
                 if self.cfg.restore_on_release:
                     for name, (value_set, prior) in list(self.owned.items()):
                         parsed = split_name(name)
@@ -565,12 +581,51 @@ class SafetyCore:
             self._log.write(json.dumps(entry, default=str) + "\n")
             self._log.flush()
 
+    def delivery(self, cmd: MonitorCommand, ok: bool, detail: str = "", unconfirmed: bool = False) -> None:
+        """Record what the controller did with a monitor command.
+
+        ``command`` entries record the decision. A failed send adds
+        ``undelivered`` (never reached the controller, or refused by it) or
+        ``unconfirmed`` (sent, but no answer: it may still be applied), once per
+        actuator. The outcome is settled later by a successful send or by the
+        next fresh observation (``delivered`` / ``dropped``), so the log never
+        shows an action as done that did not happen, or the reverse.
+        """
+        with self._lock:
+            parsed = split_name(cmd.name)
+            rack = parsed[0] if parsed else None
+            if ok:
+                if self.undelivered.pop(cmd.name, None) is not None:
+                    self._record("monitor", cmd.name, cmd.value, "delivered", cmd.rule,
+                                 "applied after an earlier failed send", rack)
+            elif cmd.name not in self.undelivered:
+                self.undelivered[cmd.name] = (cmd.value, cmd.rule)
+                self._record("monitor", cmd.name, cmd.value, "unconfirmed" if unconfirmed else "undelivered",
+                             cmd.rule, detail or "the controller did not apply it", rack)
+
+    def _settle_deliveries(self, belief: PlantBelief) -> None:
+        """On fresh data: does the plant show an unsettled command, or is it no longer needed?"""
+        for name, (value, rule) in list(self.undelivered.items()):
+            parsed = split_name(name)
+            if parsed is None or parsed[0] not in belief.racks:
+                continue
+            rack, atype = parsed
+            a = belief.racks[rack].actuators.get(atype)
+            if a is not None and int(round(a.commanded)) == value:
+                del self.undelivered[name]
+                self._record("monitor", name, value, "delivered", rule, "the plant now shows this value", rack)
+            elif rack_intents(self.views[rack]).get(atype, (None,))[0] != value:
+                del self.undelivered[name]
+                self._record("monitor", name, value, "dropped", rule,
+                             "no longer needed; the plant does not show it", rack)
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "tick": self._tick(),
                 "stale": self.stale(),
                 "latched_racks": sorted(self.latched),
+                "undelivered": sorted(self.undelivered),
                 "latch_kinds": {r: self.latch_kind.get(r) for r in sorted(self.latched)},
                 "holds": {f"rack{r}-{a}": {"value": h.value, "since_tick": h.since_tick, "reason": h.reason}
                           for (r, a), h in self.holds.items()},

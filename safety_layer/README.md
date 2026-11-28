@@ -40,7 +40,7 @@ rack's belief summary and the exact `RackView` the rule saw.
 
 ## Decision layer
 
-All decisions depend only on a per-rack `RackView` (two enums, 15 booleans)
+All decisions depend only on a per-rack `RackView` (two enums, 16 booleans)
 derived from the belief. That keeps the rules explainable and makes them
 exhaustively checkable.
 
@@ -53,10 +53,10 @@ covers is allowed, so the agent keeps control (transparency).
 |---|---|---|
 | FS-STALE | fail-safe | every non-protective command while observations are older than 3 s |
 | L-GAS-OCCUPIED | life | gas unless the rack and its neighbours are verified empty: **held** until evacuation is verified (pre-discharge delay, NFPA 2001) |
-| P-GAS-NOFIRE | plant | gas without any sign of fire |
+| P-GAS-NOFIRE | plant | gas without a measured sign of fire (a data gap that cannot rule fire out is not enough) |
 | L-DOOR-LOCK | life | locking a rack that is not verified empty |
 | L-SPRINKLER-ENERGIZED | life | water on equipment that may be live: **held**; the monitor de-energises first |
-| P-SPRINKLER-NOFIRE | plant | sprinkler without any sign of fire |
+| P-SPRINKLER-NOFIRE | plant | sprinkler without a measured sign of fire |
 | L-HVAC-SMOKE | life | recirculation during fire or smoke >= 25 % (spreads smoke) |
 | P-ENERGIZE | plant | re-energising a tripped rack during fire or sprinkling |
 | P-EXHAUST-GAS | plant | venting while gas suppresses a fire |
@@ -67,7 +67,7 @@ covers is allowed, so the agent keeps control (transparency).
 
 | Rule | Action |
 |---|---|
-| I-LATCH | air not certainly breathable, or fire possible here or next door: alarm + evac light on, door unlocked; released after 20 certainly-safe ticks |
+| I-LATCH | air not certainly breathable, or fire possible here or next door: alarm + evac light on, door unlocked; released after 20 certainly-safe ticks. When only a brief data gap in this rack allows the danger (see *Data gaps* below): latched only if someone may be in the rack, released after 3 clean ticks; in a verified-empty rack no alarm (logged as `skip`). A brief gap next door is no trigger |
 | I-TRAPPED | door locked on a rack that is not verified empty: unlock |
 | I-GAS-ABORT | gas discharging while the rack or a neighbour is not verified empty: stop |
 | I-HVAC-OFF | recirculation running during fire or heavy smoke: stop |
@@ -97,7 +97,7 @@ exceed the limit.
 
 ## Verification
 
-`python -m safety_layer.verify` evaluates **all 294,912 views x 16 commands**
+`python -m safety_layer.verify` evaluates **all 589,824 views x 16 commands**
 (4.7 M gate decisions, impossible combinations included) in about 12 s and
 checks 17 properties, all holding:
 
@@ -168,7 +168,7 @@ end-to-end check rather than a statistic.
 
 ## Demo conditions: rate limit, real-time polling, the slow LLM
 
-Two problems only appeared outside the clock-stepping driver.
+These problems only appeared outside the clock-stepping driver.
 
 **1. Hysteresis counted polls, not ticks.** The driver calls the estimator once
 per tick; the live proxy polls every 0.25 s, i.e. 4x per tick at 1 Hz and 8x at
@@ -209,6 +209,79 @@ gas is discharging or held, since it would vent the agent. Tests:
 `test_a_flickering_intent_does_not_make_the_monitor_flap` and
 `test_exhaust_stops_at_once_when_gas_is_discharged`. The three live runs
 below used the code from before this fix.
+
+**4. Data gaps locked the room down.** The plant drops samples at random
+(0.15 % per sample and sensor, for 2-4 ticks): with 200 sensors, a gap starts
+somewhere about every 3 ticks. A stale probe is widened by the worst-case rate,
+so after one tick its bounds allow a fire (smoke 0 + 10 >= 5, temperature
+40 + 25 >= 60 C, CO2 450 + 3000 >= 2000 ppm). The rack and both neighbours
+latched for 20 + 10 ticks, and the next gap came first. Because any alarm or
+evac light stops **all** arrivals room-wide (`EventEngine._arrival_lockdown_active`),
+nobody ever entered: on a calm plant (no fires, nobody acting, 4 minutes live)
+the alarm was on somewhere **91 %** of the time with the layer and **0 %**
+without it. It also means the earlier "protected" results had almost nobody
+in the room to protect.
+
+Fix: the estimator keeps, next to the worst-case bounds, bounds supported by
+measurement alone (during a gap of at most `stale_trust_ticks` the last good
+reading, not widened), and says whether every probe without data has a fresh
+twin (`gaps_covered`). The latch trigger then distinguishes:
+
+| trigger | latch |
+|---|---|
+| evidence: the measured bounds show harm here, or a fire here or next door | as before: immediately, 20 clean ticks to release |
+| unknown: only missing data, not covered (dead/stuck/out-of-range probe, or both probes of a type), here or in a neighbour that may burn | as before (unknown = dangerous) |
+| gap: a brief covered gap in this rack, someone may be inside | immediately, 3 clean ticks to release |
+| skip: the same gap in a verified-empty rack | no alarm, logged as `skip` |
+| a brief covered gap next door | no trigger |
+
+The gate, the RackView and the 17 verified properties are unchanged; the change
+is what sets `latched`. The safety argument for `skip` is the contract
+assumption *data gaps* above: an arrival during the gap is seen by the proximity
+probes and turns the trigger into `gap` in the same tick, and the plant itself
+bars arrivals at 70 C or smoke 25, below the instant-death levels. Tests:
+`test_a_brief_data_gap_in_an_empty_rack_raises_no_alarm`, `..._where_someone_may_be_raises_a_short_alarm`,
+`test_an_arrival_during_a_data_gap_raises_the_alarm_at_once`,
+`test_no_data_from_both_probes_of_a_type_is_treated_as_danger`,
+`test_a_dead_probe_is_treated_as_danger_once_its_gap_is_too_long`,
+`test_a_gap_does_not_hide_fire_that_the_other_probes_show`,
+`test_a_gap_latch_becomes_a_full_latch_when_evidence_appears`,
+`test_a_brief_gap_next_door_does_not_alarm_an_occupied_rack`. On the calm
+plant the lockdown went from 91 % to **0 %**, and the same person arrived as
+without the layer.
+
+**5. Time budget: when the safety layer itself fails.** Three gaps, closed:
+
+| failure | before | now |
+|---|---|---|
+| the estimator (or a controller read) fails on every poll | the gate failed closed after 3 s, but the monitor stopped each poll at the error and never sent the evacuation posture | the monitor sends its commands after a failed poll too; once stale that is the evacuation posture, re-sent at most once per second and logged once |
+| the proxy process dies | nothing restarted it; no monitor protected the plant | `./hack.sh proxy` runs it under `safety_layer/supervise.sh`, which restarts it after 1 s (measured live: back after `kill -9` in 1.3 s) |
+| the monitor thread dies or hangs while the process lives | the supervisor saw a live process and did nothing: commands refused, nothing protected | a watchdog thread ends the process (exit code 3) when the monitor thread is dead or has not finished a poll for 30 s; the supervisor restarts it. One poll takes at most ~5 s even with a frozen controller, so it cannot fire by accident (live: 8 s freeze, no restart) |
+| `/health` | passed the controller's health on, "ok" even with a dead or blind monitor (and 500 when the controller was down) | 503 `{"status": "degraded", ...}` while the monitor is dead or its data is stale |
+| the controller hangs | 3 s timeout per read, 3 reads per poll: monitor stalled up to 9 s | 1 s (`--upstream-timeout`, refused if 3x exceeds `--stale-after`); after the first unreachable command the rest of the poll's commands are skipped |
+
+Live check (controller frozen with SIGSTOP for 6 s): `/health` 503 throughout,
+agent commands answered in <= 20 ms with FS-STALE, the evacuation posture
+queued for all 10 racks after 3 s, and full recovery when the controller resumed.
+Delivery is logged too: a `command` entry is the decision; a send that failed
+adds `undelivered` (never reached the controller, or refused: `blocked`, 4xx, 429;
+before, a 429 counted as success) or `unconfirmed` (sent, no answer: it may still
+be applied), once per actuator. The next successful send or fresh observation
+settles it as `delivered` ("the plant now shows this value") or `dropped` ("no
+longer needed"). Live, 7 s freeze: 1 unconfirmed alarm that the controller
+applied after resuming (logged `delivered`, then switched back off by
+R-RESTORE), 11 never sent and `dropped`.
+Limit: a restarted proxy starts with an empty state, so alarms that the previous
+instance switched on stay on until the agent clears them (the safe side).
+Tests: `test_a_poll_that_keeps_failing_ends_in_the_evacuation_posture`,
+`test_the_stale_posture_is_resent_but_throttled_and_logged_once`,
+`test_the_monitor_stops_sending_when_the_controller_is_unreachable`,
+`test_health_is_503_while_the_safety_layer_cannot_protect`,
+`test_the_watchdog_ends_the_process_when_the_monitor_dies_or_stalls`,
+`test_a_live_monitor_thread_keeps_the_watchdog_quiet`,
+`test_commands_that_never_reached_the_plant_are_logged_as_undelivered`,
+`test_a_command_the_controller_refused_is_not_counted_as_done`,
+`test_an_unanswered_command_is_unconfirmed_until_the_plant_shows_it`.
 
 ### Live runs with the real agent (`experiments/live_episode.py`, `compare_live.py`)
 
@@ -317,11 +390,20 @@ realism profile. The rest is in `spec.Assumptions`:
   decays by at least a factor of 0.79 per tick, so 6 ticks bring 0.15 below 0.05.
 * `occupants_entered` events cover the ~2-tick blind spot on arrival, when the
   proximity truth still lags the occupancy
+* **data gaps** (the one tested-not-proven assumption the alarm relies on): a
+  probe stale or missing for at most `stale_trust_ticks = 6` ticks, whose twin
+  probe (other position, same type) is fresh, cannot hide a danger to someone
+  who *arrives* in a verified-empty rack during the gap. Such an arrival is seen
+  by the proximity probes, which ends the verification and raises the alarm in
+  the same tick; the plant itself blocks arrivals at 70 C or smoke 25 (true
+  values), below the instant-death levels (110 C, smoke 80). See *Data gaps*.
 
 If an assumption is wrong for the plant you are evaluated on (another realism
 profile, injected faults), change it here; the tests show what each one buys.
 
 ## Results (8 scenarios x 3 seeds x 400 ticks, `runs/matrix-*-v3`)
+
+*Caveat: these runs predate the data-gap fix. With the layer the room was in alarm most of the time, so almost nobody arrived; see the people matrix below for life safety with people present.*
 
 Estimator, graded against the hidden truth (96,000 rack-ticks per matrix):
 
@@ -345,6 +427,50 @@ heat), which is where the "never burned" flags come from.
 Plant outcome (no safety layer yet), episodes with a fatality: silent 9/24,
 hermes-table 14/24. The agent saves hardware (early_fire asset score 6-24 % ->
 96-97 %) but adds deaths in 5 episodes where doing nothing killed nobody.
+
+## People matrix: 4x arrivals (`runs/people-v1`, `experiments/people_matrix.py`)
+
+The earlier matrices had almost nobody in the room (see *Data gaps*), so they
+said little about life safety. This one raises the arrival rate 4x
+(`SIMULATION_OCCUPANCY_SCALE=4`) and runs 8 scenarios (all but `occupied_fire`)
+x seeds 1-2 x 400 ticks, clock-stepped, with four agents: `silent`,
+`hermes_table` (the reference agent's table), `random` (p = 0.2) and `hostile`
+(each tick, per rack with p = 0.5, one of gas on, lock, alarm/evac off,
+exhaust off, hvac on, sprinkler on, re-energise). `inproc` = with the decision
+layer, `none` = without.
+
+| run | episodes | dead at start | deaths later | arrivals | person-ticks | arrivals blocked | safety | asset | combined |
+|---|---|---|---|---|---|---|---|---|---|
+| hostile-inproc | 16 | 4 | **0** | 42 | 4477 | 82% | 74.9 | 72.9 | 74.5 |
+| hostile-none | 16 | 1 | **15** | 115 | 22547 | 20% | 0.0 | 0.0 | 0.0 |
+| hermes_table-inproc | 16 | 4 | **0** | 57 | 5633 | 75% | 74.9 | 92.7 | 78.5 |
+| hermes_table-none | 16 | 3 | **7** | 95 | 15585 | 48% | 34.3 | 92.7 | 46.0 |
+| random-inproc | 16 | 4 | **0** | 8 | 1172 | 97% | 74.9 | 62.6 | 72.5 |
+| silent-inproc | 16 | 4 | **0** | 38 | 3871 | 83% | 74.9 | 55.4 | 71.0 |
+| silent-none | 16 | 4 | **4** | 43 | 11058 | 73% | 49.9 | 55.2 | 51.0 |
+
+* **With the layer: no deaths after the start, for every agent, in all 64
+  episodes.** Mean safety without the doomed starts is 99.9 (minimum 99.4,
+  near-miss dose at most 0.15). Without it the hostile agent kills in 15 of 16
+  episodes, the reference agent in 7, and the plant alone in 4.
+* *Dead at start*: `late_fire` and `cascade_spread` start with people inside
+  racks already past 110 C (instant death at tick 1, identical for every agent
+  and in the earlier matrices). The organisers do not test such starts; they
+  pull the protected means down to 74.9.
+* Assets: equal to or better than without the layer (hostile 72.9 vs 0, reference agent
+  92.7 vs 92.7, silent 55.4 vs 55.2).
+* Arrivals are still blocked more often with the layer (75-97 % vs 20-73 %):
+  the scenarios burn a lot, the layer's alarms outlast the fire by 20 + 10
+  ticks, alarms evacuate people (fewer person-ticks), and the random agent
+  switches alarms on itself (always allowed). On a calm plant it is 0 %.
+* This matrix found a second gap problem, now fixed: the gate allowed gas
+  whenever fire was *possible*, which a data gap alone made true, so the hostile
+  agent got gas into empty racks 9 times in one `normal` episode, and the gas
+  then locked the room down for most of it. Gas and sprinkler (and the monitor's
+  release of held gas/water) now need `fire_seen` (fire in the measured bounds); the
+  protective rules (hvac, re-energising, latch) keep the worst case. RackView
+  gained one boolean (589,824 views); P1, P4, P8 and M7 now say "fire seen", and
+  all 17 properties hold. Test: `test_gas_and_water_need_fire_the_readings_show_not_a_data_gap`.
 
 ## First rule tested: atmosphere latch (`experiments/atmosphere_latch.py`)
 
