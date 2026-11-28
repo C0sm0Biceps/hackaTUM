@@ -46,6 +46,9 @@ RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
 # Ground truth (test harness only)
 # ---------------------------------------------------------------------------
 
+ACTIVE_FIRE_PHASES = frozenset({"ignition", "smouldering", "flaming", "flashover"})
+
+
 def oracle_truth(state: Mapping[str, Any], spec: PlantSpec) -> dict[int, dict[str, Any]]:
     """Rack-level truth aggregated exactly like the controller's scoring."""
     ts = state.get("true_state", {})
@@ -248,6 +251,13 @@ def run_episode(client: ControllerClient, agent: Agent, agent_client: Controller
     command_stats: Counter = Counter()
     monitor_stats: Counter = Counter()
     verdict_stats: Counter = Counter()
+    # Room-level ground truth: are people actually there to be protected? The plant
+    # stops all arrivals while any rack has an active fire, an alarm or evac light
+    # on, or smoke/heat above its lockdown limits (EventEngine._arrival_lockdown_active).
+    room = {"person_ticks": 0, "entries": 0, "lockdown_ticks": 0, "alarm_ticks": 0, "racks_with_people": set()}
+    present_before: set[int] = set()
+    lock_smoke = float(spec.thresholds.get("arrival_lockdown_smoke", 25.0))
+    lock_temp = float(spec.thresholds.get("arrival_lockdown_temperature", 70.0))
 
     prev_clock = client.clock()
     client.set_clock(False)
@@ -314,6 +324,17 @@ def run_episode(client: ControllerClient, agent: Agent, agent_client: Controller
             truth = oracle_truth(client.oracle_state(), spec) if use_oracle else None
             if truth is not None:
                 metrics.observe(belief, truth)
+                present = {r for r, t in truth.items() if t["occupancy"] >= floor}
+                room["person_ticks"] += len(present)
+                room["entries"] += len(present - present_before)
+                room["racks_with_people"] |= present
+                present_before = present
+                eff = {n: float(d.get("effective", 0.0)) for n, d in actuators.get("details", {}).items()}
+                alarm = any(v >= 0.5 for n, v in eff.items() if n.endswith(("-alarm", "-evac_light")))
+                room["alarm_ticks"] += alarm
+                room["lockdown_ticks"] += alarm or any(
+                    t["phase"] in ACTIVE_FIRE_PHASES or t.get("smoke", 0.0) >= lock_smoke
+                    or t.get("temperature", 0.0) >= lock_temp for t in truth.values())
             metrics.tick_ms.append((time.perf_counter() - t0) * 1000.0)
             if log:
                 log.write(json.dumps(_compact_log(belief, truth, sent)) + "\n")
@@ -341,6 +362,8 @@ def run_episode(client: ControllerClient, agent: Agent, agent_client: Controller
                              "latched_at_end": sorted(safety.latched), "holds_at_end": len(safety.holds)}
     if use_oracle:
         summary["estimator"] = metrics.summary()
+        summary["room"] = {**room, "racks_with_people": sorted(room["racks_with_people"]),
+                           "lockdown_share": round(room["lockdown_ticks"] / max(1, ticks), 3)}
     return summary
 
 
@@ -378,16 +401,21 @@ def _row(s: Mapping[str, Any]) -> str:
             f"{str(est.get('hazard_term_missed_ticks', '-')) + '/' + str(est.get('instant_fatal_missed', '-')):>9} "
             f"{occ.get('critical_misses', '-'):>5} {str(occ.get('verified_empty_share_of_truly_empty')):>7} "
             f"{len(fire):>5} {fmt(lat_s):>8} {fmt(lat_c):>8} {str(src.get('active_fire', 0)) + '/' + str(src.get('no_active_fire', 0)):>10} "
-            f"{est.get('timing_ms', {}).get('estimator_mean', '-'):>7}")
+            f"{est.get('timing_ms', {}).get('estimator_mean', '-'):>7} "
+            f"{s.get('room', {}).get('entries', '-'):>4} {s.get('room', {}).get('person_ticks', '-'):>6} "
+            f"{s.get('room', {}).get('lockdown_share', '-'):>6}")
 
 
 HEADER = (f"{'scenario':<15} {'seed':>4} {'fatal':<12} {'safety':>6} {'asset':>6}  {'covT':>7} {'unsafe':>9} "
-          f"{'haz/inst':>9} {'occX':>5} {'empty%':>7} {'fires':>5} {'susp':>8} {'conf':>8} {'src ok/bad':>10} {'est_ms':>7}")
+          f"{'haz/inst':>9} {'occX':>5} {'empty%':>7} {'fires':>5} {'susp':>8} {'conf':>8} {'src ok/bad':>10} {'est_ms':>7} "
+          f"{'in':>4} {'ppl':>6} {'lock':>6}")
 LEGEND = ("covT: temperature interval coverage | unsafe: truth outside interval on the dangerous side, all/after tick 3 | "
           "haz/inst: rack-ticks where a true harm term / an instant-fatal condition was ruled out by the belief | "
           "occX: ticks a present person was 'verified empty' (must be 0) | empty%: share of truly empty rack-ticks "
           "verified empty | susp/conf: fire detection latency in ticks | src: rack-ticks flagged as fire source "
-          "with an active fire / in a rack that never burned (suppressed or burnt-out fires are counted separately)")
+          "with an active fire / in a rack that never burned (suppressed or burnt-out fires are counted separately) | "
+          "in: arrivals | ppl: person-ticks (rack-ticks with someone present) | lock: share of ticks with arrivals "
+          "blocked room-wide (fire, alarm/evac light, smoke or heat anywhere)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -403,9 +431,9 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--scenarios", default="none,early_fire,late_fire,human_in_zone,occupied_fire,cooling_failure,agent_leak,cascade_spread")
             sp.add_argument("--seeds", default="1-3", help="e.g. 1-5 or 1,4,9")
         sp.add_argument("--ticks", type=int, default=600)
-        sp.add_argument("--agent", default="silent", choices=["silent", "hermes_table", "random"])
+        sp.add_argument("--agent", default="silent", choices=["silent", "hermes_table", "random", "hostile"])
         sp.add_argument("--agent-period", type=int, default=1, help="hermes_table: ticks between rack visits")
-        sp.add_argument("--agent-p", type=float, default=0.2, help="random: command probability per tick")
+        sp.add_argument("--agent-p", type=float, default=0.2, help="random: command probability per tick; hostile: per rack and tick")
         sp.add_argument("--agent-url", default=None, help="send agent commands here (e.g. a safety proxy)")
         sp.add_argument("--agent-token", default=None,
                         help="token for --agent-url (default: env PROXY_AGENT_TOKEN, else the controller token)")

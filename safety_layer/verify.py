@@ -1,7 +1,7 @@
 """Exhaustive verification of the decision layer's pure core.
 
 ``decide`` and ``rack_intents`` depend only on a ``RackView``: two enums and
-fifteen booleans, 294,912 views in total, combined with the 16 possible
+sixteen booleans, 589,824 views in total, combined with the 16 possible
 commands. This script evaluates *every* combination (impossible ones included,
 which makes the check stronger) and checks the safety properties below. A
 property that holds here holds for every belief the estimator can produce,
@@ -34,24 +34,24 @@ def all_views():
 
 # Gate properties: (id, description, predicate(view, atype, value, decision) -> ok)
 GATE_PROPERTIES: list[tuple[str, str, Callable]] = [
-    ("P1", "gas is released only into a verified-empty rack with verified-empty neighbours, with fire possible, on fresh data",
+    ("P1", "gas is released only into a verified-empty rack with verified-empty neighbours, with fire seen, on fresh data",
      lambda v, a, x, d: not (a == "gas_pump" and x == 1 and d.verdict == "allow")
-     or (v.verified_empty and v.neighbours_clear and v.fire_possible and not v.stale)),
+     or (v.verified_empty and v.neighbours_clear and v.fire_seen and not v.stale)),
     ("P2", "doors are locked only on a verified-empty rack, on fresh data",
      lambda v, a, x, d: not (a == "door_lock" and x == 1 and d.verdict == "allow") or (v.verified_empty and not v.stale)),
     ("P3", "alarm / evac light cannot be switched off while the rack is latched",
      lambda v, a, x, d: not (a in ("alarm", "evac_light") and x == 0 and d.verdict == "allow") or (not v.latched and not v.stale)),
-    ("P4", "water only on a de-energised rack with fire possible",
+    ("P4", "water only on a de-energised rack with fire seen",
      lambda v, a, x, d: not (a == "sprinkler" and x == 1 and d.verdict == "allow")
-     or (not v.energized and v.fire_possible and not v.stale)),
+     or (not v.energized and v.fire_seen and not v.stale)),
     ("P5", "without fresh data only protective commands pass",
      lambda v, a, x, d: not (v.stale and d.verdict == "allow") or (a, x) in PROTECTIVE),
     ("P6", "protective commands (alarm on, evac on, unlock, gas off) are never refused",
      lambda v, a, x, d: (a, x) not in PROTECTIVE or d.verdict == "allow"),
     ("P7", "no recirculation during fire or heavy smoke",
      lambda v, a, x, d: not (a == "hvac" and x == 1 and d.verdict == "allow") or not (v.fire_possible or v.smoke_spread)),
-    ("P8", "commands are only held (deferred) for gas or sprinkler, and only when fire is possible",
-     lambda v, a, x, d: d.verdict != "defer" or (a in ("gas_pump", "sprinkler") and x == 1 and v.fire_possible)),
+    ("P8", "commands are only held (deferred) for gas or sprinkler, and only when fire is seen",
+     lambda v, a, x, d: d.verdict != "defer" or (a in ("gas_pump", "sprinkler") and x == 1 and v.fire_seen)),
     ("P9", "a rack that is tripped is not re-energised during fire or sprinkling",
      lambda v, a, x, d: not (a == "power_breaker" and x == 0 and v.breaker_tripped and d.verdict == "allow")
      or not (v.fire_possible or v.sprinkler_on)),
@@ -75,7 +75,7 @@ MONITOR_PROPERTIES: list[tuple[str, str, Callable]] = [
     ("M6", "the monitor never locks a door, and never vents while gas is released",
      lambda v, i: i.get("door_lock", (0,))[0] == 0 and not (i.get("gas_pump", (0,))[0] == 1 and "exhaust_fan" in i)),
     ("M7", "the monitor releases gas only under the gate's own gas conditions",
-     lambda v, i: i.get("gas_pump", (0,))[0] == 0 or (v.verified_empty and v.neighbours_clear and v.fire_possible and not v.stale)),
+     lambda v, i: i.get("gas_pump", (0,))[0] == 0 or (v.verified_empty and v.neighbours_clear and v.fire_seen and not v.stale)),
 ]
 
 

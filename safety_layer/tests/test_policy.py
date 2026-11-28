@@ -74,14 +74,17 @@ class FakePlant:
         return {"details": {n: {"commanded": v, "effective": v, "faulted": False, "health": 1.0}
                             for n, v in self.state.items()}}
 
-    def step(self, n=1, overrides=None, events=(), polls=1):
-        """Advance ``n`` ticks; ``polls`` > 1 reads each tick several times like the live proxy."""
+    def step(self, n=1, overrides=None, events=(), polls=1, status=None):
+        """Advance ``n`` ticks; ``polls`` > 1 reads each tick several times like the live proxy.
+
+        ``status`` maps sensor names to a sample status ("stale", "missing").
+        """
         cmds = []
         for _ in range(n):
             self.tick += 1
             v = baseline_values()
             v.update(overrides() if callable(overrides) else (overrides or {}))
-            p = payload(v, self.tick)
+            p = payload(v, self.tick, status)
             for _ in range(polls):
                 self.core.observe(p, self.actuators(), events)
                 events = ()
@@ -284,3 +287,112 @@ def test_exhaust_stops_at_once_when_gas_is_discharged():
     plant.state["rack2-gas_pump"] = 1.0                        # gas released (e.g. by the agent)
     cmds = plant.step(1, overrides=_gas_air(2))
     assert ("rack2-exhaust_fan", 0, "R-RESTORE") in [(c.name, c.value, c.rule) for c in cmds]
+
+
+# -- data gaps vs. evidence: no room-wide lockdown from sensor dropouts -----------
+
+def _gap(rack, stype, *positions):
+    return {SPEC.sensor_name(rack, p, stype): "stale" for p in (positions or ("top",))}
+
+
+def _pairs(cmds):
+    return {(c.name, c.value) for c in cmds}
+
+
+def test_a_brief_data_gap_in_an_empty_rack_raises_no_alarm():
+    """The plant drops samples for 2-4 ticks about every 3 ticks somewhere; the
+    worst-case bounds of a stale probe allow a fire after one tick. In a
+    verified-empty rack that must not raise the alarm, which would stop all
+    arrivals room-wide."""
+    core, plant = core_and_plant()
+    plant.step(10)
+    for stype in ("smoke", "temperature", "co2", "gas_agent", "oxygen"):
+        cmds = plant.step(4, status=_gap(2, stype))
+        assert not cmds and not core.latched, stype
+        plant.step(4)
+    plant.step(2, status=_gap(2, "smoke"))
+    b = core.belief.racks[2]
+    assert b.fire == FireLevel.SUSPECTED and b.fire_measured == FireLevel.NONE and b.gaps_covered
+    skips = [e for e in core.recent if e["verdict"] == "skip"]
+    assert skips and {e["target"] for e in skips} <= {"rack1", "rack2", "rack3"}
+    assert not [e for e in core.recent if e["verdict"] in ("latch", "command")]
+
+
+def test_a_data_gap_where_someone_may_be_raises_a_short_alarm():
+    core, plant = core_and_plant()
+    cfg = core.cfg
+    plant.step(10, overrides=lambda: occupied(2))
+    cmds = plant.step(3, overrides=lambda: occupied(2), status=_gap(2, "smoke"))
+    assert ("rack2-alarm", 1) in _pairs(cmds) and core.latch_kind[2] == "gap"
+    assert 1 not in core.latched and 3 not in core.latched       # empty neighbours stay quiet
+    hold = 3                                                     # the estimator holds a suspicion 3 ticks
+    plant.step(hold + cfg.gap_clear_ticks, overrides=lambda: occupied(2))
+    assert 2 not in core.latched
+    cmds = plant.step(cfg.restore_dwell_ticks + 1, overrides=lambda: occupied(2))
+    assert ("rack2-alarm", 0) in _pairs(cmds)
+
+
+def test_an_arrival_during_a_data_gap_raises_the_alarm_at_once():
+    core, plant = core_and_plant()
+    plant.step(10)
+    plant.step(2, status=_gap(2, "smoke"))
+    assert not core.latched
+    cmds = plant.step(1, overrides=lambda: occupied(2), status=_gap(2, "smoke"))
+    assert ("rack2-alarm", 1) in _pairs(cmds) and core.latch_kind[2] == "gap"
+
+
+def test_no_data_from_both_probes_of_a_type_is_treated_as_danger():
+    core, plant = core_and_plant()
+    plant.step(10)
+    cmds = plant.step(2, status=_gap(2, "smoke", "top", "bottom"))
+    assert ("rack2-alarm", 1) in _pairs(cmds) and core.latch_kind[2] == "unknown"
+    assert {1, 3} <= core.latched                                # fire cannot be ruled out next door
+
+
+def test_a_dead_probe_is_treated_as_danger_once_its_gap_is_too_long():
+    core, plant = core_and_plant()
+    plant.step(10)
+    plant.step(A.stale_trust_ticks, status=_gap(2, "smoke"))
+    assert 2 not in core.latched
+    cmds = plant.step(2, status=_gap(2, "smoke"))
+    assert ("rack2-alarm", 1) in _pairs(cmds) and core.latch_kind[2] == "unknown"
+
+
+def test_a_gap_does_not_hide_fire_that_the_other_probes_show():
+    core, plant = core_and_plant()
+    plant.step(10)
+    cmds = plant.step(3, overrides=lambda: fire_readings(2), status=_gap(2, "smoke"))
+    assert ("rack2-alarm", 1) in _pairs(cmds) and core.latch_kind[2] == "evidence"
+    assert {1, 3} <= core.latched and core.latch_kind[1] == "evidence"
+
+
+def test_a_gap_latch_becomes_a_full_latch_when_evidence_appears():
+    core, plant = core_and_plant()
+    cfg = core.cfg
+    plant.step(10, overrides=lambda: occupied(2))
+    plant.step(2, overrides=lambda: occupied(2), status=_gap(2, "smoke"))
+    assert core.latch_kind[2] == "gap"
+    plant.step(2, overrides=lambda: {**occupied(2), **fire_readings(2)})
+    assert core.latch_kind[2] == "evidence"
+    plant.step(cfg.gap_clear_ticks + 4, overrides=lambda: occupied(2))
+    assert 2 in core.latched                                     # needs the full clean period
+
+
+def test_a_brief_gap_next_door_does_not_alarm_an_occupied_rack():
+    core, plant = core_and_plant()
+    plant.step(10, overrides=lambda: occupied(2))
+    cmds = plant.step(4, overrides=lambda: occupied(2), status=_gap(3, "co2", "bottom"))
+    assert core.belief.racks[3].fire == FireLevel.SUSPECTED            # the worst case allows a fire there
+    assert not core.latched and not cmds
+
+
+def test_gas_and_water_need_fire_the_readings_show_not_a_data_gap():
+    """The hostile agent got gas into empty racks whenever a data gap made fire 'possible'."""
+    core, plant = core_and_plant()
+    plant.step(10)
+    plant.step(2, status=_gap(2, "smoke"))
+    assert core.belief.racks[2].fire == FireLevel.SUSPECTED            # possible, but not seen
+    assert core.decide("rack2-gas_pump", 1).rule == "P-GAS-NOFIRE"
+    assert core.decide("rack2-sprinkler", 1).rule == "P-SPRINKLER-NOFIRE"
+    plant.step(2, overrides=lambda: fire_readings(2), status=_gap(2, "smoke"))
+    assert core.decide("rack2-gas_pump", 1).verdict == "allow"         # the other probes show the fire

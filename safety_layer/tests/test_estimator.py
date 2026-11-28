@@ -536,3 +536,21 @@ def test_one_sample_polled_many_times_does_not_verify_a_rack_empty():
         b = est.update(p, actuators())
     assert b.racks[1].occupancy != Occupancy.VERIFIED_EMPTY
     assert est.racks[1].zero_streak == 1
+
+
+def test_a_data_gap_widens_the_possible_bounds_but_not_the_measured_ones():
+    est = PlantEstimator(SPEC)
+    run(est, 12)
+    name = SPEC.sensor_name(2, "top", "smoke")
+    b = run(est, 2, start=13, status={name: "stale"}).racks[2]
+    probe = b.probes[name]
+    assert probe.gap and not probe.trusted
+    assert probe.measured.hi < fc_smoke() <= probe.interval.hi
+    assert b.fire == FireLevel.SUSPECTED and b.fire_measured == FireLevel.NONE and b.gaps_covered
+    both = {name: "stale", SPEC.sensor_name(2, "bottom", "smoke"): "stale"}
+    assert not run(est, 1, start=15, status=both).racks[2].gaps_covered
+
+
+def fc_smoke():
+    from safety_layer.estimator import FireCriteria
+    return FireCriteria().smoke

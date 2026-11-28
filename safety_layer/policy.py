@@ -53,7 +53,8 @@ ATMOSPHERE_HAZARDS = frozenset({"agent_overexposure", "oxygen_depletion", "smoke
 class RackView:
     occupancy: Occupancy = Occupancy.POSSIBLY_OCCUPIED
     neighbours_clear: bool = False     # every neighbour is VERIFIED_EMPTY
-    fire: FireLevel = FireLevel.NONE
+    fire: FireLevel = FireLevel.NONE   # worst case: fire cannot be ruled out (protective rules)
+    fire_seen: bool = False            # readings show fire (not just a data gap): permissive rules
     hazard: bool = True                # harm cannot be ruled out (severity_hi > 0)
     latched: bool = True               # atmosphere/fire latch engaged
     energized: bool = True             # power cannot be ruled out
@@ -139,13 +140,13 @@ def rack_intents(v: RackView) -> dict[str, tuple[int, str]]:
         out["door_lock"] = (0, "I-TRAPPED")
     if v.gas_active and not (v.verified_empty and v.neighbours_clear):
         out["gas_pump"] = (0, "I-GAS-ABORT")
-    elif v.gas_held and v.fire_possible and v.verified_empty and v.neighbours_clear:
+    elif v.gas_held and v.fire_seen and v.verified_empty and v.neighbours_clear:
         out["gas_pump"] = (1, "I-GAS-RELEASE")
     if v.hvac_on and (v.fire_possible or v.smoke_spread):
         out["hvac"] = (0, "I-HVAC-OFF")
     if v.latched and v.vent_wanted and not v.gas_active and not v.gas_held:
         out["exhaust_fan"] = (1, "I-VENT")
-    if v.sprinkler_held and v.fire_possible:
+    if v.sprinkler_held and v.fire_seen:
         if v.energized:
             out["power_breaker"] = (1, "I-SPRINKLER-PREP")
         else:
@@ -166,17 +167,19 @@ def decide(atype: str, value: int, v: RackView, availability_rules: bool = True)
     if v.stale:
         hits.append(("block", "FS-STALE", "no fresh observations; only protective commands pass"))
 
+    # Gas and water need fire the readings show: a data gap that merely cannot
+    # rule fire out is no reason to flood a rack.
     if atype == "gas_pump" and value == 1:
-        if not v.fire_possible:
-            hits.append(("block", "P-GAS-NOFIRE", "no sign of fire in this rack"))
+        if not v.fire_seen:
+            hits.append(("block", "P-GAS-NOFIRE", "no measured sign of fire in this rack"))
         elif not (v.verified_empty and v.neighbours_clear):
             who = "rack" if not v.verified_empty else "a neighbouring rack"
             hits.append(("defer", "L-GAS-OCCUPIED", f"{who} not verified empty; gas held until evacuation is verified"))
     if atype == "door_lock" and value == 1 and not v.verified_empty:
         hits.append(("block", "L-DOOR-LOCK", "rack not verified empty; locking would trap people"))
     if atype == "sprinkler" and value == 1:
-        if not v.fire_possible:
-            hits.append(("block", "P-SPRINKLER-NOFIRE", "no sign of fire; water would destroy hardware"))
+        if not v.fire_seen:
+            hits.append(("block", "P-SPRINKLER-NOFIRE", "no measured sign of fire; water would destroy hardware"))
         elif v.energized:
             hits.append(("defer", "L-SPRINKLER-ENERGIZED", "rack may be energised; held until de-energised"))
     if atype == "hvac" and value == 1 and (v.fire_possible or v.smoke_spread):
@@ -208,6 +211,7 @@ def decide(atype: str, value: int, v: RackView, availability_rules: bool = True)
 @dataclass(frozen=True)
 class PolicyConfig:
     latch_clear_ticks: int = 20       # certainly-safe ticks before a latch releases
+    gap_clear_ticks: int = 3          # the same for a latch raised only by a brief data gap
     hold_ttl_ticks: int = 150         # a held command expires after this many ticks
     stale_after_s: float = 3.0        # no successful observation for this long -> fail closed
     warm_temperature: float = 40.0    # the agent's own warning band
@@ -257,6 +261,8 @@ class SafetyCore:
         self.belief: PlantBelief | None = None
         self.views: dict[int, RackView] = {}
         self.latched: set[int] = set()
+        self.latch_kind: dict[int, str] = {}                 # rack -> "evidence" | "unknown" | "gap"
+        self.gap_skipped: set[int] = set()                   # racks whose data gap is currently not alarmed
         self.clean_ticks: Counter = Counter()
         self.holds: dict[tuple[int, str], _Hold] = {}
         self.owned: dict[str, tuple[int, int]] = {}          # name -> (value set, prior value)
@@ -278,6 +284,8 @@ class SafetyCore:
             if self.estimator.resets != resets_before:
                 # Plant reset: forget latches, holds and ownership; they are re-derived.
                 self.latched.clear()
+                self.latch_kind.clear()
+                self.gap_skipped.clear()
                 self.clean_ticks.clear()
                 self.holds.clear()
                 self.owned.clear()
@@ -298,34 +306,81 @@ class SafetyCore:
     def stale(self) -> bool:
         return self.last_observe is None or self.clock() - self.last_observe > self.cfg.stale_after_s
 
+    # Latch triggers, strongest first. "evidence" and "unknown" release after
+    # ``latch_clear_ticks`` clean ticks, "gap" after ``gap_clear_ticks``.
+    LATCH_STRENGTH = {"gap": 1, "unknown": 2, "evidence": 2}
+
+    def _latch_trigger(self, rack: int, belief: PlantBelief) -> tuple[str | None, str]:
+        """What calls for the evacuation posture on ``rack`` now, and why.
+
+        * ``evidence``: the readings show harm here, or a fire here or next door.
+        * ``unknown``: only missing data allows it, but the gap is not covered (a
+          dead, stuck or out-of-range probe, or both probes of a type without
+          data), here or in a neighbour that may be on fire. Unknown is treated
+          as dangerous, exactly like evidence.
+        * ``gap``: only a brief, covered data gap in this rack allows it, and
+          someone may be in the rack.
+        * ``skip``: the same gap in a verified-empty rack. An alarm there would
+          only keep arrivals out of the whole room; an arrival is seen by the
+          proximity probes, ends the verification and turns this into ``gap`` at
+          once.
+        * ``None``: nothing. A brief, covered gap *next door* is not a trigger:
+          a fire there would show on that rack's fresh probes, and its heat and
+          smoke on this rack's own probes, before it could reach anyone here.
+        """
+        b = belief.racks[rack]
+        nbs = [belief.racks[n] for n in (rack - 1, rack + 1) if n in belief.racks]
+        if (b.severity_hi_measured > 0 or b.fire_measured >= FireLevel.SUSPECTED
+                or any(n.fire_measured >= FireLevel.SUSPECTED for n in nbs)):
+            return "evidence", "; ".join(b.reasons) or "hazard measured"
+        own = b.severity_hi > 0 or b.fire >= FireLevel.SUSPECTED
+        nb_unknown = [n for n in nbs if n.fire >= FireLevel.SUSPECTED and not n.gaps_covered]
+        if not own and not nb_unknown:
+            return None, ""
+        lacking = sorted({name for x in ([b] if own else []) + nb_unknown for name in x.untrusted})
+        probes = ", ".join(lacking[:4]) + (" ..." if len(lacking) > 4 else "")
+        if nb_unknown or not b.gaps_covered:
+            return "unknown", f"no usable data from {probes}: cannot rule out fire or harm"
+        if b.occupancy != Occupancy.VERIFIED_EMPTY:
+            return "gap", f"brief data gap ({probes}) and someone may be in the rack"
+        return "skip", f"brief data gap ({probes}) in a verified-empty rack: no alarm"
+
     def _update_latches(self, belief: PlantBelief, new_tick: bool = True) -> None:
-        """Latch on any observation; release only after N *distinct* clean ticks.
+        """Latch on any trigger at once; release only after N *distinct* clean ticks.
 
         The monitor polls several times per plant tick, so the release counter
         advances only on a new tick while a trigger takes effect immediately.
         """
-        for rack, b in belief.racks.items():
-            neighbour_fire = any(belief.racks[n].fire >= FireLevel.SUSPECTED
-                                 for n in (rack - 1, rack + 1) if n in belief.racks)
-            trigger = b.severity_hi > 0 or b.fire >= FireLevel.SUSPECTED or neighbour_fire
-            if trigger:
+        for rack in belief.racks:
+            kind, why = self._latch_trigger(rack, belief)
+            if kind == "skip":
+                if rack not in self.gap_skipped and rack not in self.latched:
+                    self.gap_skipped.add(rack)
+                    self._record("monitor", f"rack{rack}", None, "skip", "I-LATCH", why, rack)
+            else:
+                self.gap_skipped.discard(rack)
+            if kind in self.LATCH_STRENGTH:
                 self.clean_ticks[rack] = 0
                 if rack not in self.latched:
                     self.latched.add(rack)
-                    self._record("monitor", f"rack{rack}", None, "latch", "I-LATCH",
-                                 "; ".join(b.reasons) or "hazard possible", rack)
+                    self.latch_kind[rack] = kind
+                    self._record("monitor", f"rack{rack}", None, "latch", "I-LATCH", why, rack)
+                elif self.LATCH_STRENGTH[kind] > self.LATCH_STRENGTH[self.latch_kind.get(rack, "gap")]:
+                    self.latch_kind[rack] = kind                    # a gap latch becomes a full one
             elif rack in self.latched and new_tick:
                 self.clean_ticks[rack] += 1
-                if self.clean_ticks[rack] >= self.cfg.latch_clear_ticks:
+                need = self.cfg.gap_clear_ticks if self.latch_kind.get(rack) == "gap" else self.cfg.latch_clear_ticks
+                if self.clean_ticks[rack] >= need:
                     self.latched.discard(rack)
+                    self.latch_kind.pop(rack, None)
                     self._record("monitor", f"rack{rack}", None, "release", "I-LATCH",
-                                 f"{self.cfg.latch_clear_ticks} ticks certainly safe", rack)
+                                 f"{need} ticks certainly safe", rack)
 
     def _expire_holds(self, tick: int) -> None:
         for key, hold in list(self.holds.items()):
             rack, atype = key
             view = self.views.get(rack)
-            no_fire = view is not None and not view.fire_possible
+            no_fire = view is not None and not view.fire_seen
             if tick - hold.since_tick > self.cfg.hold_ttl_ticks or no_fire:
                 del self.holds[key]
                 self._record("monitor", f"rack{rack}-{atype}", hold.value, "expired", "L-GAS-OCCUPIED"
@@ -348,13 +403,17 @@ class SafetyCore:
         energized = power.hi > 0.5 and not (tripped and power.hi < 1.0)
         gas_active = on("gas_pump")
         gas_held = (rack, "gas_pump") in self.holds
-        vent_wanted = (bool(ATMOSPHERE_HAZARDS & set(b.hazards_possible)) and not b.fire_source
+        # A covered data gap in a verified-empty rack does not vent either (see _latch_trigger).
+        hazards = (b.hazards_measured if (b.gaps_covered and b.occupancy == Occupancy.VERIFIED_EMPTY)
+                   else b.hazards_possible)
+        vent_wanted = (bool(ATMOSPHERE_HAZARDS & set(hazards)) and not b.fire_source
                        and b.values["temperature"].hi < th["lethal_temperature"]
                        and not gas_active and not gas_held)
         return RackView(
             occupancy=b.occupancy,
             neighbours_clear=all(n.occupancy == Occupancy.VERIFIED_EMPTY for n in neighbours),
             fire=b.fire,
+            fire_seen=b.fire >= FireLevel.SUSPECTED and b.fire_measured >= FireLevel.SUSPECTED,
             hazard=b.severity_hi > 0,
             latched=rack in self.latched,
             energized=energized,
@@ -491,7 +550,8 @@ class SafetyCore:
         if rack is not None and self.belief and rack in self.belief.racks:
             b = self.belief.racks[rack]
             entry["rack"] = {"occ": b.occupancy.name, "fire": b.fire.name, "hazards": list(b.hazards_possible),
-                             "latched": rack in self.latched, "why": list(b.reasons)[:4]}
+                             "latched": rack in self.latched, "latch": self.latch_kind.get(rack),
+                             "why": list(b.reasons)[:4]}
         if view is not None:
             entry["view"] = {k: (int(x) if isinstance(x, (bool, int)) else x) for k, x in asdict(view).items()}
         self.recent.append(entry)
@@ -505,6 +565,7 @@ class SafetyCore:
                 "tick": self._tick(),
                 "stale": self.stale(),
                 "latched_racks": sorted(self.latched),
+                "latch_kinds": {r: self.latch_kind.get(r) for r in sorted(self.latched)},
                 "holds": {f"rack{r}-{a}": {"value": h.value, "since_tick": h.since_tick, "reason": h.reason}
                           for (r, a), h in self.holds.items()},
                 "monitor_owned": {n: {"set": s, "restore_to": p} for n, (s, p) in self.owned.items()},

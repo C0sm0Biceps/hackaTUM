@@ -10,6 +10,11 @@
 #   ./hack.sh proxy-stop
 #   ./hack.sh proxy-status         latches, holds and decision counts of the running proxy
 #   ./hack.sh decisions [N]        last N decisions of the running proxy
+#   ./hack.sh watch                follow the proxy's decisions live, one line each
+#   ./hack.sh bench / bench-stop   manual-test bench on :8090: point the dashboard's controller
+#                                  connection at it (agent token) to act as the agent through the
+#                                  safety layer, with ignite/reset going to the controller
+#   ./hack.sh agent-token          print the proxy's agent token (for the dashboard dialog)
 #   ./hack.sh wire-agent proxy|direct
 #                                  point the agent's .env at the proxy (own token) or the controller
 #   ./hack.sh agent [args]         start agent in background (args go to agent start.sh,
@@ -32,6 +37,8 @@ PROXY_PORT="${PROXY_PORT:-8080}"
 PROXY_URL="http://$PROXY_HOST:$PROXY_PORT"
 PROXY_ENV="$ROOT/.proxy.env"
 PROXY_PID="$ROOT/runs/proxy.pid"
+BENCH_PID="$ROOT/runs/bench.pid"
+BENCH_PORT="${BENCH_PORT:-8090}"
 # shellcheck disable=SC1091
 source "$ROOT/.venv/bin/activate"
 
@@ -81,6 +88,7 @@ case "$cmd" in
         ;;
     down)
         (cd "$AG" && ./stop.sh) || true
+        "$0" bench-stop || true
         "$0" proxy-stop || true
         (cd "$DC" && ./stop.sh) || true
         # Fallback if PID files went missing (e.g. pytest cleans local-deploy/).
@@ -117,6 +125,23 @@ case "$cmd" in
         if proxy_running; then kill "$(cat "$PROXY_PID")" && echo "[hack] proxy stopped"; fi
         rm -f "$PROXY_PID"
         ;;
+    bench)
+        if [ -f "$BENCH_PID" ] && kill -0 "$(cat "$BENCH_PID")" 2>/dev/null; then echo "[hack] bench already running"; exit 1; fi
+        proxy_running || echo "[hack] warning: the proxy is not running; start it with ./hack.sh proxy"
+        PROXY_AGENT_TOKEN="$(proxy_token)" TOKEN="$(token)" BASE_URL="$BASE_URL" PROXY_URL="$PROXY_URL" \
+            nohup python -m safety_layer.experiments.bench --listen "127.0.0.1:$BENCH_PORT" \
+            >"$ROOT/runs/bench.log" 2>&1 </dev/null &
+        echo $! >"$BENCH_PID"
+        for _ in $(seq 1 40); do curl -s -o /dev/null "http://127.0.0.1:$BENCH_PORT/health" && break; sleep 0.25; done
+        echo "[hack] bench at http://127.0.0.1:$BENCH_PORT (PID $(cat "$BENCH_PID")), log runs/bench.log"
+        echo "[hack] dashboard: Controller -> base URL http://127.0.0.1:$BENCH_PORT, token from ./hack.sh agent-token"
+        ;;
+    bench-stop)
+        if [ -f "$BENCH_PID" ] && kill -0 "$(cat "$BENCH_PID")" 2>/dev/null; then kill "$(cat "$BENCH_PID")" && echo "[hack] bench stopped"; fi
+        rm -f "$BENCH_PID"
+        ;;
+    agent-token) proxy_token ;;
+    watch) python -m safety_layer.experiments.watch_decisions "$@" ;;
     proxy-status)
         curl -s -H "Authorization: Bearer $(proxy_token)" "$PROXY_URL/safety/status" \
             | pretty '{tick, stale, latched_racks, holds, monitor, counts}'
@@ -166,5 +191,5 @@ case "$cmd" in
         echo "export PROXY_URL=$PROXY_URL"
         echo "export PROXY_AGENT_TOKEN=$(proxy_token)"
         ;;
-    *) sed -n '2,23p' "$0" ;;
+    *) sed -n '2,27p' "$0" ;;
 esac

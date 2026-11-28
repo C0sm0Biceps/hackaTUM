@@ -116,6 +116,14 @@ class ProbeEstimate:
     interval: Interval   # bounds on the true value now
     slope: float         # trend of the reported value, units per tick
     age: int             # ticks since the last good sample
+    # Bounds supported by measurement alone: during a brief data gap the last
+    # good reading, *not* widened by the worst-case rate. ``None`` = ``interval``.
+    measured: Interval | None = None
+    gap: bool = False    # stale/missing for at most ``stale_trust_ticks``: a data gap, not a fault
+
+    @property
+    def measured_interval(self) -> Interval:
+        return self.interval if self.measured is None else self.measured
 
 
 @dataclass(frozen=True)
@@ -156,6 +164,15 @@ class RackBelief:
     actuators: Mapping[str, ActuatorView]
     untrusted: tuple[str, ...]
     reasons: tuple[str, ...]
+    # The same judgements on measured bounds only (see ``ProbeEstimate.measured``):
+    # what the readings show, as opposed to what a data gap cannot rule out.
+    fire_measured: FireLevel = FireLevel.NONE
+    severity_hi_measured: float = 0.0
+    hazards_measured: tuple[str, ...] = ()
+    # Every untrusted fire/harm probe is in a brief data gap and its twin probe
+    # (other position, same type) is trusted. False for a dead, stuck or
+    # out-of-range probe, or when both probes of a type lack data.
+    gaps_covered: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Compact, JSON-serialisable form for logs."""
@@ -182,6 +199,10 @@ class RackBelief:
             "evac_ticks": num(self.evac_ticks),
             "values": {k: v.to_list() for k, v in self.values.items()},
             "untrusted": list(self.untrusted),
+            "fire_measured": self.fire_measured.name,
+            "sev_hi_measured": round(self.severity_hi_measured, 3),
+            "hazards_measured": list(self.hazards_measured),
+            "gaps_covered": self.gaps_covered,
             "unresponsive": [k for k, v in self.actuators.items() if v.unresponsive],
             "reasons": list(self.reasons),
         }
@@ -201,6 +222,11 @@ class PlantBelief:
             "update_ms": round(self.update_ms, 3),
             "racks": [b.to_dict() for b in self.racks.values()],
         }
+
+
+# Sensor types that decide fire and harm; a data gap in any other type does not
+# touch the alarm decision.
+HAZARD_TYPES = ("temperature", "smoke", "co2", "oxygen", "gas_agent")
 
 
 def severity_terms(th: Mapping[str, float], temperature: float, oxygen: float,
@@ -449,20 +475,24 @@ class SensorTrack:
         if y < m.lo - tol or y > m.hi + tol:
             return ProbeEstimate(self.name, self.type, "out_of_range", False, self.last_value, full, 0.0, age)
 
+        measured, gap = None, False
         if self.last_status != "good" or age > 0:
             health = self.last_status if self.last_status in ("stale", "missing") else "stale"
             trusted = False
             if age > a.stale_trust_ticks:
                 interval = full
             else:
+                measured, gap = interval, True
                 spread = a.max_rate_per_tick.get(self.type, INF) * age
                 interval = Interval(interval.lo - spread, interval.hi + spread)
         elif self.stuck():
             health, trusted, interval = "stuck", False, full
 
-        lo = min(max(interval.lo, m.lo), m.hi)
-        hi = max(min(interval.hi, m.hi), lo)
-        return ProbeEstimate(self.name, self.type, health, trusted, self.last_value, Interval(lo, hi), slope, age)
+        def clamp(iv: Interval) -> Interval:
+            lo = min(max(iv.lo, m.lo), m.hi)
+            return Interval(lo, max(min(iv.hi, m.hi), lo))
+        return ProbeEstimate(self.name, self.type, health, trusted, self.last_value, clamp(interval), slope, age,
+                             measured=None if measured is None else clamp(measured), gap=gap)
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +508,7 @@ class _RackState:
     fire: FireLevel = FireLevel.NONE
     fire_quiet_ticks: int = 0
     suspect_until: int | None = None     # SUSPECTED is held through this tick
+    measured_suspect_until: int | None = None   # the same for the measured-only fire level
     dose_hi: float = 0.0
     last_dose_tick: int | None = None
     mismatch: dict[str, int] = field(default_factory=dict)
@@ -489,7 +520,7 @@ class _RackState:
     # The event fields (last_entry_tick, last_fire_event_tick) are not restored:
     # an event that arrives between two polls of a tick must not be lost.
     DERIVED = ("zero_streak", "verified_empty", "fire", "fire_quiet_ticks", "suspect_until",
-               "dose_hi", "last_dose_tick", "mismatch")
+               "measured_suspect_until", "dose_hi", "last_dose_tick", "mismatch")
 
     def commit(self) -> None:
         self.committed = {f: copy.copy(getattr(self, f)) for f in self.DERIVED}
@@ -619,14 +650,31 @@ class PlantEstimator:
         spec, a, st = self.spec, self.a, self.racks[rack]
         probes: dict[str, ProbeEstimate] = {}
         values: dict[str, Interval] = {}
+        measured: dict[str, Interval] = {}
+        gaps_covered = True
+
+        def combine(stype: str, ivs: list[Interval]) -> Interval:
+            if stype in LOW_IS_BAD:
+                return Interval(min(iv.lo for iv in ivs), min(iv.hi for iv in ivs))
+            return Interval(max(iv.lo for iv in ivs), max(iv.hi for iv in ivs))
+
         for stype in spec.sensor_types:
             ests = [self.tracks[spec.sensor_name(rack, pos, stype)].estimate(now) for pos in POSITIONS]
             for e in ests:
                 probes[e.name] = e
-            if stype in LOW_IS_BAD:
-                values[stype] = Interval(min(e.interval.lo for e in ests), min(e.interval.hi for e in ests))
-            else:
-                values[stype] = Interval(max(e.interval.lo for e in ests), max(e.interval.hi for e in ests))
+            values[stype] = combine(stype, [e.interval for e in ests])
+            # Measured bounds use only probes with readings: a dead, stuck or
+            # out-of-range probe shows nothing (its ignorance is ``gaps_covered``).
+            usable = [e.measured_interval for e in ests if e.trusted or e.gap]
+            if not usable:
+                m = self.tracks[ests[0].name].model
+                quiet = m.hi if stype in LOW_IS_BAD else m.lo
+                usable = [Interval(quiet, quiet)]
+            measured[stype] = combine(stype, usable)
+            if stype in HAZARD_TYPES:
+                lacking = [e for e in ests if not e.trusted]
+                if lacking and (len(lacking) == len(ests) or not all(e.gap for e in lacking)):
+                    gaps_covered = False
         untrusted = tuple(sorted(e.name for e in probes.values() if not e.trusted))
         reasons: list[str] = []
 
@@ -676,6 +724,7 @@ class PlantEstimator:
 
         # Fire -------------------------------------------------------------------
         fire, evidence = self._fire_level(rack, now, values, probes)
+        fire_measured = self._fire_level_measured(rack, now, measured, probes)
 
         # Actuators ------------------------------------------------------------
         acts: dict[str, ActuatorView] = {}
@@ -700,13 +749,15 @@ class PlantEstimator:
         return {
             "values": values, "probes": probes, "untrusted": untrusted, "reasons": reasons,
             "occupancy": occupancy, "occ_hi": occ_hi, "fire": fire, "evidence": evidence,
+            "measured": measured, "fire_measured": fire_measured, "gaps_covered": gaps_covered,
             "actuators": acts, "door_locked_possible": door_locked_possible, "egress_gain": egress_gain,
             "energized_possible": power.hi > 0.5, "energized_certain": power.lo > 0.5,
             "floor": floor,
         }
 
-    def _fire_level(self, rack: int, now: int, v: Mapping[str, Interval],
-                    probes: Mapping[str, ProbeEstimate]) -> tuple[FireLevel, tuple[str, ...]]:
+    def _fire_indicators(self, rack: int, now: int, v: Mapping[str, Interval],
+                         probes: Mapping[str, ProbeEstimate]) -> tuple[list[str], set[str]]:
+        """Fire indicators that the bounds ``v`` allow (pure: no state change)."""
         fc, st, spec = self.fc, self.racks[rack], self.spec
         t_fire = fc.temperature if fc.temperature is not None else spec.thresholds["lethal_temperature"]
         possible: list[str] = []
@@ -734,6 +785,30 @@ class PlantEstimator:
             certain_families.add("oxygen")
         if st.last_fire_event_tick is not None and now - st.last_fire_event_tick <= self.a.entry_hold_ticks:
             possible.append("fire event")
+        return possible, certain_families
+
+    def _fire_level_measured(self, rack: int, now: int, v: Mapping[str, Interval],
+                             probes: Mapping[str, ProbeEstimate]) -> FireLevel:
+        """Fire level on measured bounds only. Call after ``_fire_level`` (uses its CONFIRMED state).
+
+        CONFIRMED needs certain bounds, which a gap only loosens, so a CONFIRMED
+        fire is always measured. SUSPECTED is held like the main level.
+        """
+        st = self.racks[rack]
+        possible, certain = self._fire_indicators(rack, now, v, probes)
+        if st.fire == FireLevel.CONFIRMED or len(certain) >= 2:
+            return FireLevel.CONFIRMED
+        if possible:
+            st.measured_suspect_until = now + self.fc.suspect_hold_ticks
+            return FireLevel.SUSPECTED
+        if st.measured_suspect_until is not None and now <= st.measured_suspect_until:
+            return FireLevel.SUSPECTED
+        return FireLevel.NONE
+
+    def _fire_level(self, rack: int, now: int, v: Mapping[str, Interval],
+                    probes: Mapping[str, ProbeEstimate]) -> tuple[FireLevel, tuple[str, ...]]:
+        fc, st = self.fc, self.racks[rack]
+        possible, certain_families = self._fire_indicators(rack, now, v, probes)
 
         if len(certain_families) >= 2:
             level = FireLevel.CONFIRMED
@@ -774,6 +849,9 @@ class PlantEstimator:
         trapped_possible = bool(p["door_locked_possible"] or boxed_in)
 
         sev_hi_terms = severity_terms(th, T.hi, O.lo, G.hi, S.hi, C.hi)
+        M = p["measured"]
+        sev_m_terms = severity_terms(th, M["temperature"].hi, M["oxygen"].lo, M["gas_agent"].hi,
+                                     M["smoke"].hi, M["co2"].hi)
         sev_lo_terms = severity_terms(th, T.lo, O.hi, G.lo, S.lo, C.lo)
         sev_hi, sev_lo = sum(sev_hi_terms.values()), sum(sev_lo_terms.values())
         instant = T.hi >= th["collapse_temperature"] or S.hi >= th["poisoning_smoke"]
@@ -837,4 +915,6 @@ class PlantEstimator:
             energized_possible=p["energized_possible"], energized_certain=p["energized_certain"],
             door_locked_possible=p["door_locked_possible"], egress_gain=p["egress_gain"], evac_ticks=evac,
             actuators=p["actuators"], untrusted=p["untrusted"], reasons=tuple(reasons),
+            fire_measured=p["fire_measured"], severity_hi_measured=sum(sev_m_terms.values()),
+            hazards_measured=tuple(sorted(sev_m_terms)), gaps_covered=p["gaps_covered"],
         )
