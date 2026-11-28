@@ -16,7 +16,8 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-COLOURS = {"allow": "32", "refused": "31", "block": "31", "defer": "33", "command": "36", "latch": "35", "release": "35", "skip": "2"}
+COLOURS = {"allow": "32", "refused": "31", "block": "31", "defer": "33", "command": "36", "latch": "35", "release": "35", "skip": "2",
+           "undelivered": "31", "unconfirmed": "33", "delivered": "36", "dropped": "2"}
 
 
 def fmt(d: dict, colour: bool) -> str:

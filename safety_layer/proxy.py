@@ -41,6 +41,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 from collections import Counter
@@ -144,25 +145,67 @@ class Monitor(threading.Thread):
         self.last_error = ""
         self.commands_sent = 0
         self.command_failures = 0
+        self.last_loop = time.monotonic()   # end of the latest loop iteration (for the watchdog)
 
     def step(self) -> None:
-        readings = self.upstream.readings()
-        actuators = self.upstream.actuators()
-        fresh = []
-        for ev in self.upstream.events(limit=100).get("events", []):
-            key = (ev.get("timestamp"), ev.get("event"), ev.get("rack_id"))
-            if key not in self.seen:
-                self.seen.add(key)
-                fresh.append(ev)
-        self.core.observe(readings, actuators, fresh)
-        for cmd in self.core.monitor_commands():
+        """One poll: observe the plant, then send the core's protective commands.
+
+        The commands are sent even when observing failed (controller error, a
+        bug in the estimator): once observations are stale the core answers with
+        the evacuation posture, so a broken poll still ends in the safe state.
+        The failure is re-raised afterwards so it is counted.
+        """
+        failure: Exception | None = None
+        try:
+            readings = self.upstream.readings()
+            actuators = self.upstream.actuators()
+            fresh = []
+            for ev in self.upstream.events(limit=100).get("events", []):
+                key = (ev.get("timestamp"), ev.get("event"), ev.get("rack_id"))
+                if key not in self.seen:
+                    self.seen.add(key)
+                    fresh.append(ev)
+            self.core.observe(readings, actuators, fresh)
+        except Exception as exc:  # noqa: BLE001 - fall through to the protective commands
+            failure = exc
+        self.send(self.core.monitor_commands())
+        if failure is not None:
+            raise failure
+
+    def send(self, commands) -> None:
+        """Send the core's commands; report each outcome back to it (``SafetyCore.delivery``).
+
+        Only ``"status": "applied"`` counts as done: the controller answers
+        ``blocked`` (its own guardrails) or ``{"error": ...}`` (bad request,
+        401, 429) for a command it did not carry out.
+        """
+        commands = list(commands)
+        for i, cmd in enumerate(commands):
             try:
                 resp = self.upstream.command(cmd.name, cmd.value)
-                self.commands_sent += 1
-                if resp.get("status") not in (None, "applied", "accepted", "ok") and "error" in resp:
-                    self.command_failures += 1
-            except requests.RequestException:
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                # Controller unreachable: every further command would wait out its
+                # timeout too and stall the monitor. They are re-sent later. A read
+                # timeout means the request got there: it may still be applied.
                 self.command_failures += 1
+                late = isinstance(exc, requests.ReadTimeout)
+                self.core.delivery(cmd, False, f"no answer within the timeout ({exc.__class__.__name__}); may still apply"
+                                   if late else f"controller unreachable ({exc.__class__.__name__})", unconfirmed=late)
+                for rest in commands[i + 1:]:
+                    self.core.delivery(rest, False, "not sent: controller unreachable")
+                break
+            except requests.RequestException as exc:
+                self.command_failures += 1
+                self.core.delivery(cmd, False, f"request failed ({exc.__class__.__name__})")
+                continue
+            self.commands_sent += 1
+            ok = isinstance(resp, dict) and resp.get("status") == "applied"
+            if not ok:
+                self.command_failures += 1
+                answer = (resp.get("reason") or resp.get("error") or resp.get("status")) if isinstance(resp, dict) else resp
+                self.core.delivery(cmd, False, f"controller answered: {answer}"[:200])
+            else:
+                self.core.delivery(cmd, True)
 
     def run(self) -> None:
         while not self.stop_event.is_set():
@@ -178,7 +221,40 @@ class Monitor(threading.Thread):
                         and exc.response.status_code == 429:
                     self.rate_limited += 1
                 self.last_error = f"{exc.__class__.__name__}: {exc}"
+            self.last_loop = time.monotonic()
             self.stop_event.wait(max(0.0, self.poll_s - (time.monotonic() - started)))
+
+
+class Watchdog(threading.Thread):
+    """Ends the process when the monitor thread has died or stopped looping.
+
+    A proxy whose monitor does not run must not stay up: it would still refuse
+    the agent's commands (fail closed) but protect nothing, and the supervisor
+    (``safety_layer/supervise.sh``) only restarts a process that exited. One
+    poll takes at most ~5 s even with the controller frozen (1 s timeouts, the
+    rest of the commands skipped), so ``stall_s`` = 30 s cannot fire by accident.
+    """
+
+    def __init__(self, monitor: Monitor, stall_s: float = 30.0, interval_s: float = 1.0,
+                 clock: Callable[[], float] = time.monotonic, exit_fn: Callable[[int], None] = os._exit):
+        super().__init__(name="safety-watchdog", daemon=True)
+        self.monitor, self.stall_s, self.interval_s, self.clock, self.exit_fn = monitor, stall_s, interval_s, clock, exit_fn
+
+    def check(self) -> str | None:
+        if not self.monitor.is_alive():
+            return "monitor thread died"
+        if self.clock() - self.monitor.last_loop > self.stall_s:
+            return f"monitor made no poll for more than {self.stall_s:.0f} s"
+        return None
+
+    def run(self) -> None:
+        while True:
+            reason = self.check()
+            if reason is not None:
+                print(f"[proxy] {reason}: exiting so the supervisor restarts the proxy", file=sys.stderr, flush=True)
+                self.exit_fn(3)
+                return
+            time.sleep(self.interval_s)
 
 
 def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_token: str,
@@ -217,8 +293,10 @@ def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_
             r = session.request(method, upstream_base + path, headers=upstream_headers,
                                 params=request.args, json=body, timeout=timeout_s)
         except requests.RequestException as exc:
-            return jsonify({"status": "error", "reason": f"controller unreachable: {exc.__class__.__name__}",
-                            "blocked_by": "safety_layer"}), 502
+            resp = jsonify({"status": "error", "reason": f"controller unreachable: {exc.__class__.__name__}",
+                            "blocked_by": "safety_layer"})
+            resp.status_code = 502
+            return resp
         content = r.content
         if path == "/simulation/events" and r.ok:
             try:
@@ -231,8 +309,24 @@ def create_app(core: SafetyCore, upstream_base: str, upstream_token: str, agent_
 
     @app.get("/health")
     def health():
+        """The controller's health, but 503 while the safety layer cannot protect.
+
+        A proxy whose monitor is dead or blind must not look healthy: commands
+        are then refused anyway (fail closed), and an operator or supervisor
+        should see why.
+        """
         wait = health_bucket.take()
-        return too_many(wait) if wait else forward("GET", "/health")
+        if wait:
+            return too_many(wait)
+        resp = forward("GET", "/health")
+        if monitor is None:
+            return resp
+        alive, fresh = monitor.is_alive(), not core.stale()
+        if resp.status_code == 200 and alive and fresh:
+            return resp
+        return jsonify({"status": "degraded", "controller_status": resp.status_code, "monitor_alive": alive,
+                        "observations_fresh": fresh, "last_error": getattr(monitor, "last_error", ""),
+                        "blocked_by": "safety_layer"}), 503
 
     @app.get("/safety/status")
     def safety_status():
@@ -297,6 +391,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--controller", default=None, help="controller base URL (default: BASE_URL or local-deploy)")
     p.add_argument("--poll", type=float, default=0.25, help="monitor poll interval in seconds")
     p.add_argument("--stale-after", type=float, default=3.0, help="fail closed after this many seconds without data")
+    p.add_argument("--upstream-timeout", type=float, default=1.0,
+                   help="monitor's per-request timeout; a poll makes 3 reads, so keep 3x this <= --stale-after")
     p.add_argument("--no-availability-rules", action="store_true", help="allow the agent to cut power on healthy racks")
     p.add_argument("--agent-rate", type=float, default=4.0, help="agent requests per second and route")
     p.add_argument("--agent-burst", type=float, default=40.0, help="agent burst per route")
@@ -323,12 +419,15 @@ def main(argv: list[str] | None = None) -> int:
 
     log_dir = Path(args.log_dir) if args.log_dir else RUNS_DIR / f"proxy-{time.strftime('%Y%m%d-%H%M%S')}"
     log_dir.mkdir(parents=True, exist_ok=True)
-    upstream = ControllerClient(base, token, timeout=3.0, rate_limit_per_min=0)
+    if 3 * args.upstream_timeout > args.stale_after:
+        raise SystemExit("--upstream-timeout x 3 (one poll) must not exceed --stale-after")
+    upstream = ControllerClient(base, token, timeout=args.upstream_timeout, rate_limit_per_min=0)
     spec = PlantSpec.from_capabilities(upstream.capabilities())
     cfg = PolicyConfig(stale_after_s=args.stale_after, availability_rules=not args.no_availability_rules)
     core = SafetyCore(spec, cfg, log_path=log_dir / "decisions.jsonl")
     monitor = Monitor(core, upstream, poll_s=args.poll)
     monitor.start()
+    Watchdog(monitor).start()
     host, port = args.listen.rsplit(":", 1)
     print(f"[proxy] controller {base}  listening on http://{host}:{port}  decisions -> {log_dir/'decisions.jsonl'}",
           flush=True)

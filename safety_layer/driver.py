@@ -287,6 +287,8 @@ def run_episode(client: ControllerClient, agent: Agent, agent_client: Controller
                 return
             for cmd in safety.monitor_commands():
                 resp = client.command(cmd.name, cmd.value)
+                safety.delivery(cmd, resp.get("status") == "applied",
+                                f"controller answered: {resp.get('reason') or resp.get('error') or resp.get('status')}")
                 monitor_stats[cmd.rule] += 1
                 sent.append({"name": cmd.name, "value": cmd.value, "status": resp.get("status", "error"),
                              "source": "monitor", "rule": cmd.rule})
